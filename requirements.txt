@@ -1,0 +1,5 @@
+fastapi>=0.115,<1
+pydantic-settings>=2.4,<3
+SQLAlchemy>=2,<3
+psycopg[binary]>=3.2,<4
+python-multipart>=0.0.9,<1

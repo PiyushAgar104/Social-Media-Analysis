@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider, useQuery } from '@tanstack/react-query'
+import { QueryClient, QueryClientProvider, useMutation, useQuery } from '@tanstack/react-query'
 import axios from 'axios'
 import {
   Bar,
@@ -14,14 +14,12 @@ import {
   XAxis,
   YAxis,
 } from 'recharts'
-import { useEffect, useMemo, useState } from 'react'
-
-type Mode = 'live' | 'demo'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 
 type Kpi = {
   label: string
   value: string
-  change: string
+  change: string | null
   trend: 'up' | 'down' | 'neutral'
 }
 
@@ -36,8 +34,9 @@ type Trend = {
   name: string
   volume: number
   sentiment: number
-  risk: number
-  velocity: number
+  engagement?: number | null
+  risk: number | null
+  velocity: number | null
   signal: string
 }
 
@@ -50,23 +49,61 @@ type AlertItem = {
 
 type FeedItem = {
   source: string
-  author: string
+  author: string | null
+  author_verified?: boolean | null
   title: string
   text: string
-  url: string
-  timestamp: string
-  language: string
-  likes: number
-  comments: number
-  shares: number
-  views: number
-  location: string
+  url: string | null
+  timestamp: string | null
+  language: string | null
+  likes: number | null
+  comments: number | null
+  shares?: number | null
+  views: number | null
+  location: string | null
+  verification_status?: string
+  sentiment?: 'positive' | 'neutral' | 'negative'
 }
 
 type SourceStatus = {
   name: string
   status: string
   detail: string
+  last_attempted_at?: string | null
+  last_success_at?: string | null
+  records_fetched?: number
+  records_inserted?: number
+  records_updated?: number
+  records_duplicate?: number
+  records_failed?: number
+  error_message?: string | null
+  verified?: boolean
+  collection_mode?: string
+  next_scheduled_at?: string | null
+}
+
+type SyncHistoryItem = {
+  id: number
+  source: string
+  started_at: string
+  completed_at: string
+  status: string
+  records_collected: number
+  records_fetched: number
+  records_inserted: number
+  records_updated: number
+  records_duplicate: number
+  records_failed: number
+  error_message: string | null
+}
+
+type DashboardMetrics = {
+  verified_records: number
+  unverified_historical_records: number
+  new_records_24h: number
+  active_sources: number
+  configured_sources: number
+  failed_sources: number
 }
 
 type Geography = {
@@ -74,10 +111,21 @@ type Geography = {
   value: number
 }
 
+type TrackedKeyword = {
+  id: number
+  keyword: string
+  category: string | null
+  is_active: boolean
+  created_at: string
+}
+
 type DashboardResponse = {
   mode: string
   banner: string
   status_message: string
+  last_updated?: string | null
+  record_count?: number
+  metrics: DashboardMetrics
   kpis: Kpi[]
   trend_series: TrendPoint[]
   trends: Trend[]
@@ -90,130 +138,65 @@ type DashboardResponse = {
 type Theme = 'dark' | 'light' | 'system'
 type FeedFilter = 'all' | 'positive' | 'neutral' | 'negative'
 type MediaAnalysis = {
-  asset: string
-  mediaType: 'Image' | 'Video'
-  risk: number
-  level: string
-  deepfake: number
-  manipulation: number
-  authenticity: number
-  metadata: string
-  source: string
-  visual: string
-  audio: string
-  verdict: string
-  suspiciousFrames: number
-  faceManipulation: number
-  syncRisk: number
+  detection_id: number
+  filename: string
+  media_type: 'image' | 'video'
+  classification: string
+  deepfake_score: number
+  confidence: number
+  frames_processed: number
+  inference_ms: number
+  model_id: string
+  method: string
+  limitations: string
+  created_at: string
 }
 
-const streamEvents = [
-  { platform: 'X', topic: '#GridResilience', headline: 'Regional grid resilience discussion accelerates', author: '@energywatch', location: 'US / Canada', sentiment: 'positive' as const, credibility: 'Medium', risk: 31, likes: 12800, comments: 840, shares: 2900 },
-  { platform: 'Reddit', topic: 'Energy storage policy', headline: 'Community compares new storage incentives across regions', author: 'u/marketpulse', location: 'UK / EU', sentiment: 'neutral' as const, credibility: 'Medium', risk: 42, likes: 8200, comments: 1100, shares: 640 },
-  { platform: 'YouTube', topic: 'Climate tech funding', headline: 'Analysts review the latest climate-tech funding cycle', author: 'GridSignal', location: 'Global', sentiment: 'positive' as const, credibility: 'High', risk: 18, likes: 5700, comments: 420, shares: 380 },
-  { platform: 'News', topic: 'Grid operator updates', headline: 'Operators publish updated emergency reserve guidance', author: 'Reuters', location: 'APAC', sentiment: 'neutral' as const, credibility: 'High', risk: 12, likes: 3400, comments: 180, shares: 720 },
-  { platform: 'X', topic: 'Battery safety claims', headline: 'Unverified battery safety claim begins cross-platform spread', author: '@civicbrief', location: 'United States', sentiment: 'negative' as const, credibility: 'Low', risk: 79, likes: 9100, comments: 1400, shares: 3300 },
-  { platform: 'Reddit', topic: 'Climate investment', headline: 'Investors debate whether new capital signals a durable trend', author: 'u/longhorizon', location: 'Germany', sentiment: 'positive' as const, credibility: 'Medium', risk: 24, likes: 4600, comments: 520, shares: 290 },
-]
+type DetectionHistoryItem = Omit<MediaAnalysis, 'method' | 'limitations' | 'detection_id'> & { id: number }
 
-const demoTopics = ['Grid resilience', 'Energy storage', 'Climate tech', 'Battery safety', 'Emergency reserves', 'Climate investment']
-
-const rumours = [
-  { claim: '“The national grid will be offline for 72 hours this weekend.”', type: 'Social post', risk: 86, misinformation: 91, confidence: 94, status: 'False', credibility: 'Low', platforms: 5, evidence: 'No primary-source confirmation; recycled 2024 image; coordinated repost timing.' },
-  { claim: '“New battery storage plants are causing regional water contamination.”', type: 'Video + text', risk: 63, misinformation: 68, confidence: 81, status: 'Suspicious', credibility: 'Low', platforms: 3, evidence: 'Unverified footage location; claim conflicts with regulator reports.' },
-  { claim: '“Grid operators are expanding emergency reserve capacity.”', type: 'News report', risk: 18, misinformation: 11, confidence: 89, status: 'Verified', credibility: 'High', platforms: 7, evidence: 'Matched operator release, filings, and independent reporting.' },
-]
-
-const defaultMediaAnalysis: MediaAnalysis = {
-  asset: 'viral-grid-incident.mp4',
-  mediaType: 'Video',
-  risk: 78,
-  level: 'HIGH',
-  deepfake: 64,
-  manipulation: 72,
-  authenticity: 22,
-  metadata: 'Anomalous',
-  source: 'Low reliability',
-  visual: 'Frame interpolation detected at 00:18–00:22',
-  audio: 'Lip-sync drift detected in 3.4% of speech',
-  verdict: 'High Risk — likely manipulated',
-  suspiciousFrames: 14,
-  faceManipulation: 69,
-  syncRisk: 41,
+type ClaimEvidenceResult = {
+  claim: string
+  evidence: Array<{ title: string; url: string; source: string | null; published_at: string | null }>
+  disclaimer: string
 }
-
-const riskDistribution = [
-  { name: 'Low risk', value: 42, color: '#34d399' },
-  { name: 'Medium', value: 28, color: '#fbbf24' },
-  { name: 'High', value: 21, color: '#fb7185' },
-  { name: 'Critical', value: 9, color: '#a78bfa' },
-]
-
-const platformRisk = [
-  { platform: 'X', claims: 42, confirmed: 18 },
-  { platform: 'Reddit', claims: 31, confirmed: 16 },
-  { platform: 'YouTube', claims: 24, confirmed: 11 },
-  { platform: 'News', claims: 12, confirmed: 8 },
-]
-
-const spreadTimeline = [
-  { time: '08:00', mentions: 420, platforms: 1 },
-  { time: '09:00', mentions: 980, platforms: 2 },
-  { time: '10:00', mentions: 2400, platforms: 4 },
-  { time: '11:00', mentions: 4100, platforms: 5 },
-  { time: '12:00', mentions: 5300, platforms: 6 },
-]
 
 const queryClient = new QueryClient()
+const navigationItems = [
+  { label: 'Dashboard', target: 'dashboard', icon: '▦' },
+  { label: 'Intelligence Center', target: 'intelligence', icon: '◈' },
+  { label: 'Live Trends', target: 'live-trends', icon: '⌁' },
+  { label: 'Content Feed', target: 'content-feed', icon: '▤' },
+  { label: 'Sentiment', target: 'sentiment', icon: '◉' },
+  { label: 'Topics & Tags', target: 'topics', icon: '◇' },
+  { label: 'Risk Analysis', target: 'risk-analysis', icon: '◌' },
+  { label: 'Multimodal Lab', target: 'multimodal-lab', icon: '▣' },
+  { label: 'Alerts', target: 'alerts', icon: '♧' },
+  { label: 'Source Comparison', target: 'source-comparison', icon: '⌘' },
+  { label: 'AI Insights', target: 'sentiment', icon: '✦' },
+  { label: 'Settings', target: 'intelligence', icon: '⚙' },
+]
 
-const defaultDashboard: DashboardResponse = {
-  mode: 'demo',
-  banner: 'DEMO MODE — SIMULATED DATA',
-  status_message: 'Demonstration data is enabled to preview the product experience.',
-  kpis: [
-    { label: 'Content signals', value: '38.6K', change: '+16.4%', trend: 'up' },
-    { label: 'Positive sentiment', value: '68%', change: '+4.1%', trend: 'up' },
-    { label: 'Misinformation risk', value: '24%', change: '-2.8%', trend: 'down' },
-    { label: 'Geo coverage', value: '42 regions', change: '+7', trend: 'up' },
-  ],
-  trend_series: [
-    { time: '00:00', volume: 500, sentiment: 58, risk: 21 },
-    { time: '04:00', volume: 820, sentiment: 60, risk: 24 },
-    { time: '08:00', volume: 1200, sentiment: 64, risk: 27 },
-    { time: '12:00', volume: 1500, sentiment: 67, risk: 29 },
-    { time: '16:00', volume: 1850, sentiment: 69, risk: 31 },
-    { time: '20:00', volume: 2150, sentiment: 72, risk: 35 },
-  ],
-  trends: [
-    { name: '#electionwatch', volume: 14200, sentiment: 64, risk: 48, velocity: 3.9, signal: 'Early surge' },
-    { name: '#greenenergy', volume: 11800, sentiment: 72, risk: 31, velocity: 3.1, signal: 'Sustained growth' },
-    { name: '#cybersecurity', volume: 9600, sentiment: 69, risk: 46, velocity: 2.9, signal: 'Watchlist' },
-    { name: '#climatetech', volume: 8400, sentiment: 74, risk: 22, velocity: 2.6, signal: 'Momentum' },
-  ],
-  alerts: [
-    { level: 'high', title: 'Narrative acceleration', summary: 'A misinformation cluster around energy policy is expanding across Reddit and news conversations.', source: 'Cross-platform' },
-    { level: 'medium', title: 'Regional spike', summary: 'Mentions of grid resilience increased sharply in the Northeast and West Coast.', source: 'Geo intelligence' },
-    { level: 'low', title: 'Sentiment shift', summary: 'Brand perception around logistics and supply chains is turning more positive in U.S. audiences.', source: 'Social listening' },
-  ],
-  feed: [
-    { source: 'Reddit', author: 'u/marketpulse', title: 'Users tracking an unusually fast adoption curve in EV charging capacity discussions', text: 'The volume of discussion is accelerating, and claims are spreading faster across niche communities.', url: 'https://example.com/ev-charging', timestamp: '2026-09-20T10:24:00Z', language: 'en', likes: 820, comments: 110, shares: 42, views: 18500, location: 'United States' },
-    { source: 'YouTube', author: 'GridSignal', title: 'Policy analysts debate resilience upgrades after recent outages', text: 'New commentary is surfacing across creator channels with rapid engagement growth.', url: 'https://example.com/grid-policy', timestamp: '2026-09-20T09:40:00Z', language: 'en', likes: 1760, comments: 194, shares: 88, views: 40200, location: 'Canada' },
-    { source: 'Google News', author: 'Reuters', title: 'Energy storage investment heats up as grid operators look to resilience', text: 'Coverage is broadening beyond technical reporting into mainstream business analysis.', url: 'https://example.com/energy-storage', timestamp: '2026-09-20T08:12:00Z', language: 'en', likes: 430, comments: 58, shares: 26, views: 11200, location: 'United Kingdom' },
-  ],
-  geography: [
-    { region: 'North America', value: 34 },
-    { region: 'Europe', value: 26 },
-    { region: 'Asia', value: 22 },
-    { region: 'Middle East', value: 11 },
-    { region: 'LATAM', value: 7 },
-  ],
-  sources: [
-    { name: 'Reddit', status: 'Demo Stream', detail: 'Live demo events are streaming locally.' },
-    { name: 'YouTube', status: 'Demo Stream', detail: 'Live demo events are streaming locally.' },
-    { name: 'GDELT', status: 'Demo Stream', detail: 'Live demo events are streaming locally.' },
-    { name: 'News RSS', status: 'Demo Stream', detail: 'Live demo events are streaming locally.' },
-    { name: 'X', status: 'Demo Stream', detail: 'Live demo events are streaming locally.' },
-  ],
+const emptyDashboard: DashboardResponse = {
+  mode: 'live',
+  banner: 'LIVE MODE — NO DATA',
+  status_message: 'Waiting for the first live provider sync.',
+  last_updated: null,
+  record_count: 0,
+  metrics: {
+    verified_records: 0,
+    unverified_historical_records: 0,
+    new_records_24h: 0,
+    active_sources: 0,
+    configured_sources: 0,
+    failed_sources: 0,
+  },
+  kpis: [],
+  trend_series: [],
+  trends: [],
+  alerts: [],
+  feed: [],
+  geography: [],
+  sources: [],
 }
 
 function getStatusClass(status: string): string {
@@ -221,72 +204,50 @@ function getStatusClass(status: string): string {
     case 'Connected':
       return 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
     case 'Error':
+    case 'Unavailable':
+    case 'Rate Limited':
       return 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+    case 'Permission Required':
+      return 'border-orange-500/40 bg-orange-500/10 text-orange-300'
+    case 'Syncing':
+      return 'border-blue-500/40 bg-blue-500/10 text-blue-300'
+    case 'Not Synced':
     case 'Not Configured':
+    case 'Credentials Required':
     default:
       return 'border-slate-500/40 bg-slate-500/10 text-slate-300'
   }
 }
 
-function riskTone(score: number): string {
-  if (score >= 75) return 'text-rose-300'
-  if (score >= 45) return 'text-amber-300'
-  return 'text-emerald-300'
-}
+const apiBase = import.meta.env.VITE_API_BASE_URL?.replace(/\/$/, '') ?? ''
 
-function statusTone(status: string): string {
-  if (status === 'False') return 'border-rose-500/40 bg-rose-500/10 text-rose-300'
-  if (status === 'Suspicious') return 'border-amber-500/40 bg-amber-500/10 text-amber-300'
-  return 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-}
-
-function RiskGauge({ score, label }: { score: number; label: string }) {
-  const radius = 42
-  const circumference = 2 * Math.PI * radius
-  const offset = circumference - (score / 100) * circumference
-  return (
-    <div className="relative h-32 w-32 shrink-0">
-      <svg className="h-full w-full -rotate-90" viewBox="0 0 100 100">
-        <circle cx="50" cy="50" r={radius} fill="none" stroke="currentColor" strokeWidth="8" className="text-slate-800" />
-        <circle
-          cx="50"
-          cy="50"
-          r={radius}
-          fill="none"
-          stroke="currentColor"
-          strokeWidth="8"
-          strokeLinecap="round"
-          strokeDasharray={circumference}
-          strokeDashoffset={offset}
-          className={score >= 75 ? 'text-rose-400' : score >= 45 ? 'text-amber-400' : 'text-emerald-400'}
-        />
-      </svg>
-      <div className="absolute inset-0 flex flex-col items-center justify-center">
-        <span className={`text-2xl font-semibold ${riskTone(score)}`}>{score}</span>
-        <span className="text-[10px] uppercase tracking-[0.16em] text-slate-400">{label}</span>
-      </div>
-    </div>
-  )
-}
-
-async function fetchDashboard(mode: Mode): Promise<DashboardResponse> {
-  const { data } = await axios.get<DashboardResponse>(`/api/dashboard?mode=${mode}`)
+async function fetchDashboard(): Promise<DashboardResponse> {
+  const { data } = await axios.get<DashboardResponse>(`${apiBase}/api/dashboard?mode=live`)
   return data
 }
 
 function AppContents() {
-  const [mode, setMode] = useState<Mode>('demo')
-  const [liveUpdate, setLiveUpdate] = useState<DashboardResponse | null>(null)
+  const [activeNav, setActiveNav] = useState('Dashboard')
   const [theme, setTheme] = useState<Theme>('light')
-  const [streamIndex, setStreamIndex] = useState(0)
   const [feedPaused, setFeedPaused] = useState(false)
   const [platformFilter, setPlatformFilter] = useState('All')
   const [sentimentFilter, setSentimentFilter] = useState<FeedFilter>('all')
-  const [lastUpdated, setLastUpdated] = useState(new Date())
+  const [feedSearch, setFeedSearch] = useState('')
+  const [feedStartDate, setFeedStartDate] = useState('')
+  const [feedEndDate, setFeedEndDate] = useState('')
+  const [feedPage, setFeedPage] = useState(1)
+  const [keywordInput, setKeywordInput] = useState('')
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [uploadStatus, setUploadStatus] = useState('Ready for upload')
   const [uploadedAnalysis, setUploadedAnalysis] = useState<MediaAnalysis | null>(null)
+  const [uploadError, setUploadError] = useState<string | null>(null)
+  const [cameraStream, setCameraStream] = useState<MediaStream | null>(null)
+  const [isAnalyzing, setIsAnalyzing] = useState(false)
+  const [claimText, setClaimText] = useState('')
+  const cameraVideoRef = useRef<HTMLVideoElement | null>(null)
+  const inferenceBusyRef = useRef(false)
+  const inferMediaRef = useRef<(file: File) => Promise<void>>(async () => {})
 
   useEffect(() => {
     const root = document.documentElement
@@ -294,115 +255,210 @@ function AppContents() {
     root.dataset.theme = theme === 'system' && prefersLight ? 'light' : theme === 'light' ? 'light' : 'dark'
   }, [theme])
 
-  useEffect(() => {
-    if (feedPaused) return undefined
-    const timer = window.setInterval(() => {
-      setStreamIndex((current) => (current + 1) % streamEvents.length)
-      setLastUpdated(new Date())
-    }, 3500)
-    return () => window.clearInterval(timer)
-  }, [feedPaused])
-
   useEffect(() => () => {
     if (previewUrl) URL.revokeObjectURL(previewUrl)
   }, [previewUrl])
 
-  const streamRows = useMemo(() => {
-    const rows = Array.from({ length: 4 }, (_, offset) => streamEvents[(streamIndex + offset) % streamEvents.length])
-    return rows.map((item, offset) => ({
-      ...item,
-      timestamp: new Date(Date.now() - offset * 47000).toISOString(),
-      engagement: item.likes + item.comments + item.shares,
-      velocity: `${(2.4 + ((streamIndex + offset) % 5) * 0.6).toFixed(1)}x`,
-    }))
-  }, [streamIndex])
+  useEffect(() => {
+    if (!cameraStream || !cameraVideoRef.current) return
+    const video = cameraVideoRef.current
+    video.srcObject = cameraStream
+    void video.play().catch(() => {
+      setUploadError('The camera preview could not start. Check browser camera permissions.')
+    })
+    return () => {
+      if (video.srcObject === cameraStream) video.srcObject = null
+      cameraStream.getTracks().forEach((track) => track.stop())
+    }
+  }, [cameraStream])
+
+  useEffect(() => {
+    if (!cameraStream) return
+    let cancelled = false
+    const timer = window.setInterval(() => {
+      const video = cameraVideoRef.current
+      if (!video || video.readyState < 2 || !video.videoWidth || inferenceBusyRef.current) return
+      const canvas = document.createElement('canvas')
+      canvas.width = video.videoWidth
+      canvas.height = video.videoHeight
+      const context = canvas.getContext('2d')
+      if (!context) return
+      context.drawImage(video, 0, 0, canvas.width, canvas.height)
+      canvas.toBlob((blob) => {
+        if (!blob || cancelled) return
+        void inferMediaRef.current(new File([blob], 'webcam-frame.jpg', { type: 'image/jpeg' }))
+      }, 'image/jpeg', 0.85)
+    }, 5000)
+    return () => {
+      cancelled = true
+      window.clearInterval(timer)
+    }
+  }, [cameraStream])
+
+  const detectionHistoryQuery = useQuery({
+    queryKey: ['deepfake-history'],
+    queryFn: async () => (await axios.get<{ detections: DetectionHistoryItem[] }>(`${apiBase}/api/deepfake/history`)).data.detections,
+    staleTime: 15000,
+    refetchInterval: 30000,
+  })
+
+  const claimEvidenceQuery = useMutation({
+    mutationFn: async (claim: string) => (
+      await axios.get<ClaimEvidenceResult>(`${apiBase}/api/claims/search`, { params: { claim } })
+    ).data,
+  })
+
+  const trackedKeywordsQuery = useQuery({
+    queryKey: ['tracked-keywords'],
+    queryFn: async () => (
+      await axios.get<{ keywords: TrackedKeyword[] }>(`${apiBase}/api/keywords`)
+    ).data.keywords,
+    staleTime: 15000,
+  })
+
+  const syncHistoryQuery = useQuery({
+    queryKey: ['sync-history'],
+    queryFn: async () => (
+      await axios.get<{ history: SyncHistoryItem[] }>(`${apiBase}/api/sync/history?limit=8`)
+    ).data.history,
+    staleTime: 15000,
+    refetchInterval: 30000,
+  })
+
+  const addTrackedKeyword = useMutation({
+    mutationFn: async (keyword: string) => (
+      await axios.post<TrackedKeyword>(`${apiBase}/api/keywords`, { keyword })
+    ).data,
+    onSuccess: async () => {
+      setKeywordInput('')
+      await queryClient.invalidateQueries({ queryKey: ['tracked-keywords'] })
+    },
+  })
+
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
+    queryKey: ['dashboard', 'live'],
+    queryFn: fetchDashboard,
+    staleTime: 6000,
+    refetchInterval: feedPaused ? false : 30000,
+  })
+
+  const dashboard = {
+    ...emptyDashboard,
+    ...data,
+    metrics: data?.metrics ?? emptyDashboard.metrics,
+  }
+  const streamRows = useMemo(() => dashboard.feed.map((item) => {
+    const engagementCounts = [item.likes, item.comments, item.shares].filter((value): value is number => value !== null && value !== undefined)
+    const topic = item.title.match(/#[\p{L}\p{N}_]+/u)?.[0] ?? item.title
+    return {
+      platform: item.source,
+      topic,
+      headline: item.title,
+      author: item.author ?? 'Not provided by source',
+      location: item.location ?? 'Not provided by source',
+      sentiment: item.sentiment ?? 'neutral',
+      credibility: item.author_verified === true ? 'Platform badge reported' : 'Not independently verified',
+      risk: null,
+      likes: item.likes,
+      comments: item.comments,
+      shares: item.shares ?? null,
+      views: item.views,
+      timestamp: item.timestamp,
+      engagement: engagementCounts.length ? engagementCounts.reduce((sum, value) => sum + value, 0) : null,
+      velocity: 'Not available',
+      url: item.url,
+      text: item.text,
+      verificationStatus: item.verification_status ?? 'Unverified historical',
+    }
+  }), [dashboard.feed])
 
   const filteredStreamRows = streamRows.filter((item) =>
     (platformFilter === 'All' || item.platform === platformFilter)
     && (sentimentFilter === 'all' || item.sentiment === sentimentFilter)
+    && (!feedSearch.trim() || `${item.headline} ${item.text ?? ''} ${item.author}`.toLowerCase().includes(feedSearch.trim().toLowerCase()))
+    && (!feedStartDate || Boolean(item.timestamp && item.timestamp.slice(0, 10) >= feedStartDate))
+    && (!feedEndDate || Boolean(item.timestamp && item.timestamp.slice(0, 10) <= feedEndDate))
   )
+  const feedPageSize = 20
+  const feedPageCount = Math.max(1, Math.ceil(filteredStreamRows.length / feedPageSize))
+  const visibleFeedPage = Math.min(feedPage, feedPageCount)
+  const paginatedStreamRows = filteredStreamRows.slice((visibleFeedPage - 1) * feedPageSize, visibleFeedPage * feedPageSize)
 
   const analyticsRows = streamRows
   const analytics = useMemo(() => {
-    const totalMentions = analyticsRows.reduce((sum, item) => sum + item.likes + item.comments + item.shares, 0)
-    const engagement = analyticsRows.reduce((sum, item) => sum + item.engagement, 0)
+    const totalMentions = analyticsRows.length
+    const engagementRows = analyticsRows.filter((item) => item.engagement !== null)
+    const engagement = engagementRows.length
+      ? engagementRows.reduce((sum, item) => sum + (item.engagement ?? 0), 0)
+      : null
     const positive = analyticsRows.filter((item) => item.sentiment === 'positive').length
     const negative = analyticsRows.filter((item) => item.sentiment === 'negative').length
     const neutral = analyticsRows.filter((item) => item.sentiment === 'neutral').length
-    const highRisk = analyticsRows.filter((item) => item.risk >= 70).length
-    const topics = demoTopics.map((topic) => {
-      const matching = analyticsRows.filter((item) => item.topic.toLowerCase().includes(topic.toLowerCase().split(' ')[0]))
-      const mentions = matching.reduce((sum, item) => sum + item.likes + item.comments + item.shares, 0)
-      return {
-        topic,
-        mentions,
-        engagement: mentions,
-        sentiment: matching.length ? Math.round(matching.reduce((sum, item) => sum + (item.sentiment === 'positive' ? 78 : item.sentiment === 'neutral' ? 58 : 32), 0) / matching.length) : 0,
-        risk: matching.length ? Math.round(matching.reduce((sum, item) => sum + item.risk, 0) / matching.length) : 0,
-        velocity: matching.length ? (2.2 + matching.length * 0.8 + (streamIndex % 3) * 0.3).toFixed(1) : '1.2',
-      }
-    }).sort((a, b) => b.mentions - a.mentions)
-    const platformData = ['Reddit', 'YouTube', 'X', 'News'].map((platform) => ({
-      platform,
-      value: analyticsRows.filter((item) => item.platform === platform).length,
-      engagement: analyticsRows.filter((item) => item.platform === platform).reduce((sum, item) => sum + item.engagement, 0),
-      positive: analyticsRows.filter((item) => item.platform === platform && item.sentiment === 'positive').length,
-      neutral: analyticsRows.filter((item) => item.platform === platform && item.sentiment === 'neutral').length,
-      negative: analyticsRows.filter((item) => item.platform === platform && item.sentiment === 'negative').length,
-      lowRisk: analyticsRows.filter((item) => item.platform === platform && item.risk < 45).length,
-      mediumRisk: analyticsRows.filter((item) => item.platform === platform && item.risk >= 45 && item.risk < 70).length,
-      highRisk: analyticsRows.filter((item) => item.platform === platform && item.risk >= 70).length,
+    const topics = dashboard.trends.map((trend) => ({
+      topic: trend.name,
+      mentions: trend.volume,
+      engagement: trend.engagement ?? null,
+      sentiment: trend.sentiment,
+      risk: null,
+      velocity: 'Not available',
     }))
-    const platformContribution = platformData.map((item) => ({ name: item.platform, value: item.engagement }))
-    const rumourSpread = ['Reddit', 'X', 'YouTube', 'News'].map((platform, index) => {
-      const rows = analyticsRows.filter((item) => item.platform === platform)
+    const platformNames = [...new Set(analyticsRows.map((item) => item.platform))]
+    const platformData = platformNames.map((platform) => {
+      const sourceRows = analyticsRows.filter((item) => item.platform === platform)
+      const withEngagement = sourceRows.filter((item) => item.engagement !== null)
       return {
         platform,
-        mentions: rows.length,
-        engagement: rows.reduce((sum, item) => sum + item.engagement, 0),
-        velocity: `${(2.1 + ((streamIndex + index) % 5) * 0.7).toFixed(1)}x`,
-        risk: rows.length ? Math.round(rows.reduce((sum, item) => sum + item.risk, 0) / rows.length) : 0,
+        value: sourceRows.length,
+        engagement: withEngagement.length
+          ? withEngagement.reduce((sum, item) => sum + (item.engagement ?? 0), 0)
+          : null,
+        positive: sourceRows.filter((item) => item.sentiment === 'positive').length,
+        neutral: sourceRows.filter((item) => item.sentiment === 'neutral').length,
+        negative: sourceRows.filter((item) => item.sentiment === 'negative').length,
       }
     })
-    const momentumSeries = Array.from({ length: 6 }, (_, index) => {
-      const interval = index + 1
-      const point: Record<string, string | number> = { time: `${8 + index * 2}:00` }
-      platformData.forEach((platform, platformIndex) => {
-        const base = platform.engagement / Math.max(platformData.reduce((sum, item) => sum + item.engagement, 0), 1) * 100
-        point[platform.platform] = Math.round(base * (0.68 + interval * 0.055 + ((streamIndex + platformIndex + interval) % 3) * 0.06))
-      })
-      return point
+    const platformContribution = platformData.flatMap((item) =>
+      item.engagement === null ? [] : [{ name: item.platform, value: item.engagement }]
+    )
+    const momentumByHour = new Map<string, Record<string, string | number>>()
+    analyticsRows.forEach((item) => {
+      if (!item.timestamp) return
+      const hour = new Date(item.timestamp).toISOString().slice(0, 13)
+      const point = momentumByHour.get(hour) ?? { time: hour }
+      point[item.platform] = Number(point[item.platform] ?? 0) + 1
+      momentumByHour.set(hour, point)
     })
-    const topicMomentum = demoTopics.map((topic) => {
-      const topicRows = analyticsRows.filter((item) => item.topic.toLowerCase().includes(topic.toLowerCase().split(' ')[0]))
-      const platformScores = ['X', 'Reddit', 'YouTube', 'News'].map((platform) => {
-        const row = topicRows.find((item) => item.platform === platform)
-        return row ? Math.round(row.engagement * (1 + (streamIndex % 3) * 0.08)) : 0
-      })
-      const momentum = platformScores.reduce((sum, value) => sum + value, 0)
+    const momentumSeries = [...momentumByHour.values()].sort((a, b) => String(a.time).localeCompare(String(b.time)))
+    const topicMomentum = topics.slice(0, 4).map((topic) => {
+      const topicTerm = topic.topic.replace(/^#/, '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+      const topicPattern = new RegExp(`(^|[^a-z0-9])${topicTerm}([^a-z0-9]|$)`, 'i')
+      const matchingRows = analyticsRows.filter((item) => topicPattern.test(`${item.headline} ${item.text ?? ''}`))
+      const momentum = matchingRows.length
       return {
-        topic,
-        x: platformScores[0],
-        reddit: platformScores[1],
-        youtube: platformScores[2],
-        news: platformScores[3],
+        topic: topic.topic,
+        platforms: platformData.map((platform) => ({
+          name: platform.platform,
+          count: matchingRows.filter((item) => item.platform === platform.platform).length,
+        })),
         momentum,
-        direction: momentum > 4000 ? 'Rising' : momentum > 0 ? 'Stable' : 'Falling',
       }
-    }).sort((a, b) => b.momentum - a.momentum).slice(0, 4)
+    })
+    const engagementByHour = new Map<string, number>()
+    analyticsRows.forEach((item) => {
+      if (!item.timestamp || item.engagement === null) return
+      const hour = new Date(item.timestamp).toISOString().slice(0, 13)
+      engagementByHour.set(hour, (engagementByHour.get(hour) ?? 0) + item.engagement)
+    })
     return {
       totalMentions,
       engagement,
       activeTrends: topics.filter((item) => item.mentions > 0).length,
-      rumours: analyticsRows.filter((item) => item.risk >= 45).length,
-      highRisk,
       positive,
       negative,
       neutral,
       topics,
       platformData,
       platformContribution,
-      rumourSpread,
       momentumSeries,
       topicMomentum,
       sentimentData: [
@@ -410,80 +466,94 @@ function AppContents() {
         { name: 'Neutral', value: neutral, color: '#64748b' },
         { name: 'Negative', value: negative, color: '#dc2626' },
       ],
-      riskData: [
-        { name: 'Low', value: analyticsRows.filter((item) => item.risk < 45).length },
-        { name: 'Medium', value: analyticsRows.filter((item) => item.risk >= 45 && item.risk < 70).length },
-        { name: 'High', value: highRisk },
-      ],
-      engagementTrend: Array.from({ length: 5 }, (_, index) => ({
-        time: `${8 + index}:00`,
-        engagement: Math.round((engagement / 5) * (0.74 + index * 0.08 + ((streamIndex + index) % 2) * 0.05)),
-      })),
+      engagementTrend: [...engagementByHour.entries()].sort(([a], [b]) => a.localeCompare(b))
+        .map(([time, value]) => ({ time, engagement: value })),
     }
-  }, [analyticsRows, streamIndex])
+  }, [analyticsRows, dashboard.trends])
+
+  function navigateToSection(item: (typeof navigationItems)[number]) {
+    setActiveNav(item.label)
+    document.getElementById(item.target)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+  }
 
   function handleFile(file: File | undefined) {
     if (!file) return
     const allowed = ['image/jpeg', 'image/png', 'image/webp', 'video/mp4', 'video/quicktime', 'video/x-msvideo']
     if (!allowed.includes(file.type)) {
       setUploadStatus('Unsupported file type. Use JPG, JPEG, PNG, WEBP, MP4, MOV, or AVI.')
+      setUploadError('This file type is not supported.')
       return
     }
+    cameraStream?.getTracks().forEach((track) => track.stop())
+    setCameraStream(null)
     if (previewUrl) URL.revokeObjectURL(previewUrl)
     setSelectedFile(file)
     setPreviewUrl(URL.createObjectURL(file))
     setUploadStatus('Uploaded — ready to analyze')
+    setUploadError(null)
     setUploadedAnalysis(null)
   }
 
-  function analyzeMedia() {
-    if (!selectedFile) return
-    const isVideo = selectedFile.type.startsWith('video/')
-    const hash = selectedFile.size % 17
-    setUploadedAnalysis({
-      ...defaultMediaAnalysis,
-      asset: selectedFile.name,
-      mediaType: isVideo ? 'Video' : 'Image',
-      risk: isVideo ? 78 + (hash % 5) : 68 + (hash % 9),
-      level: isVideo ? 'HIGH' : 'MEDIUM',
-      deepfake: isVideo ? 64 + (hash % 7) : 18 + (hash % 8),
-      manipulation: isVideo ? 72 + (hash % 6) : 46 + (hash % 10),
-      authenticity: isVideo ? 22 - (hash % 5) : 49 + (hash % 8),
-      metadata: hash % 2 === 0 ? 'Anomalous' : 'No anomaly detected',
-      source: hash % 3 === 0 ? 'Low reliability' : 'Unknown — not verified',
-      visual: isVideo ? 'Frame interpolation detected in sampled sequence' : 'Compression pattern requires source confirmation',
-      audio: isVideo ? 'Lip-sync drift detected in sampled speech' : 'Not applicable',
-      verdict: isVideo ? 'High Risk — review before publication' : 'Medium Risk — source verification required',
-      suspiciousFrames: isVideo ? 12 + (hash % 9) : 0,
-      faceManipulation: isVideo ? 61 + (hash % 12) : 0,
-      syncRisk: isVideo ? 35 + (hash % 15) : 0,
-    })
-    setUploadStatus('Demo analysis complete — deterministic file signal engine')
-  }
-
-  useEffect(() => {
-    const socket = new WebSocket('ws://localhost:8000/ws/live')
-
-    socket.onmessage = (event) => {
-      const data = JSON.parse(event.data) as { payload?: DashboardResponse }
-      if (data.payload) {
-        setLiveUpdate(data.payload)
-      }
-    }
-
-    return () => {
-      socket.close()
+  const inferMedia = useCallback(async (file: File) => {
+    if (inferenceBusyRef.current) return
+    inferenceBusyRef.current = true
+    setIsAnalyzing(true)
+    setUploadError(null)
+    setUploadStatus('Loading model and analyzing media…')
+    const form = new FormData()
+    form.append('file', file)
+    try {
+      const { data: result } = await axios.post<MediaAnalysis>(`${apiBase}/api/deepfake/analyze`, form)
+      setUploadedAnalysis(result)
+      setUploadStatus(`Model inference complete in ${result.inference_ms.toLocaleString()} ms`)
+      await queryClient.invalidateQueries({ queryKey: ['deepfake-history'] })
+    } catch (requestError) {
+      const detail = axios.isAxiosError<{ detail?: string }>(requestError)
+        ? requestError.response?.data?.detail
+        : undefined
+      setUploadStatus('Analysis unavailable')
+      setUploadError(detail ?? 'Could not reach the local inference API.')
+    } finally {
+      inferenceBusyRef.current = false
+      setIsAnalyzing(false)
     }
   }, [])
+  useEffect(() => {
+    inferMediaRef.current = inferMedia
+  }, [inferMedia])
 
-  const { data, isLoading, error } = useQuery({
-    queryKey: ['dashboard', mode],
-    queryFn: () => fetchDashboard(mode),
-    staleTime: 6000,
-  })
+  async function analyzeMedia() {
+    if (!selectedFile || selectedFile.size > 50 * 1024 * 1024) {
+      setUploadError('Select a supported file no larger than 50 MB.')
+      return
+    }
+    await inferMedia(selectedFile)
+  }
 
-  const dashboard = mode === 'live' ? (liveUpdate ?? data ?? defaultDashboard) : (data ?? defaultDashboard)
-  const analysis = uploadedAnalysis ?? defaultMediaAnalysis
+  async function startCamera() {
+    setUploadError(null)
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setUploadError('Camera access is unavailable in this browser or page context.')
+      return
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'user' }, audio: false })
+      if (previewUrl) URL.revokeObjectURL(previewUrl)
+      setPreviewUrl(null)
+      setSelectedFile(null)
+      setUploadedAnalysis(null)
+      setCameraStream(stream)
+      setUploadStatus('Camera active — sampling one frame every five seconds')
+    } catch {
+      setUploadError('Camera permission was denied or no camera is available.')
+    }
+  }
+
+  function stopCamera() {
+    cameraStream?.getTracks().forEach((track) => track.stop())
+    setCameraStream(null)
+    setUploadStatus('Camera stopped')
+  }
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 transition-colors">
@@ -497,23 +567,25 @@ function AppContents() {
             </div>
           </div>
           <nav className="sidebar-nav" aria-label="Primary navigation">
-            {['Dashboard', 'Intelligence Center', 'Live Trends', 'Content Feed', 'Sentiment', 'Topics & Tags', 'Risk Analysis', 'Multimodal Lab', 'Alerts', 'Source Comparison', 'AI Insights', 'Settings'].map((item, index) => (
-              <button key={item} type="button" className={`sidebar-link ${index === 0 ? 'active' : ''}`}>
-                <span className="sidebar-icon">{['▦', '◈', '⌁', '▤', '◉', '◇', '◌', '▣', '♧', '⌘', '✦', '⚙'][index]}</span>
-                <span>{item}</span>
-                {item === 'Alerts' && <span className="sidebar-badge">5</span>}
+            {navigationItems.map((item) => (
+              <button key={item.label} type="button" onClick={() => navigateToSection(item)} className={`sidebar-link ${activeNav === item.label ? 'active' : ''}`}>
+                <span className="sidebar-icon">{item.icon}</span>
+                <span>{item.label}</span>
+                {item.label === 'Alerts' && dashboard.alerts.length > 0 && <span className="sidebar-badge">{dashboard.alerts.length}</span>}
               </button>
             ))}
           </nav>
           <div className="engine-card">
             <div className="engine-title"><span className="engine-dot" /> Real-Time Engine</div>
-            <p>Aggregating and normalizing live multi-channel signals with local demo streaming.</p>
+            <p>Polling configured provider APIs; live mode only shows records returned by those providers.</p>
           </div>
         </aside>
-        <main className="dashboard-main">
+        <main id="dashboard" className="dashboard-main">
         <div className="topic-strip">
-          <span className="topic-label">Popular topics</span>
-          {['#AI Technology', '#OpenAI', '#Climate Change', '#Bitcoin', '#Semiconductor', '#Cybersecurity'].map((topic) => <span key={topic} className="topic-chip">{topic}</span>)}
+          <span className="topic-label">Topics to monitor</span>
+          {trackedKeywordsQuery.data?.map((item) => <span key={item.id} className="topic-chip">{item.keyword}</span>)}
+          {!trackedKeywordsQuery.isLoading && !trackedKeywordsQuery.isError && !trackedKeywordsQuery.data?.length && <span className="topic-empty">No tracked keywords</span>}
+          {trackedKeywordsQuery.isError && <span className="topic-empty">Tracked keywords unavailable</span>}
         </div>
         <div className="mx-auto max-w-7xl">
         <header className="panel mb-6 overflow-hidden p-4 md:p-6">
@@ -528,21 +600,11 @@ function AppContents() {
 
             <div className="flex flex-wrap items-center justify-end gap-2">
               <div className="flex items-center gap-2 rounded-full border border-cyan-500/30 bg-slate-900 p-1">
-                {(['live', 'demo'] as const).map((option) => (
-                  <button
-                    key={option}
-                    type="button"
-                    onClick={() => setMode(option)}
-                    className={`rounded-full px-4 py-2 text-sm font-medium transition ${
-                      mode === option
-                        ? 'bg-cyan-500 text-slate-950 shadow-lg shadow-cyan-500/20'
-                        : 'text-slate-300 hover:bg-slate-800'
-                    }`}
-                  >
-                    {option === 'live' ? 'LIVE MODE' : 'DEMO MODE'}
-                  </button>
-                ))}
+                <span className="rounded-full bg-cyan-500 px-4 py-2 text-sm font-medium text-slate-950">{dashboard.banner}</span>
               </div>
+              <button type="button" title="Reload the dashboard and sync providers that are due." onClick={() => void refetch()} disabled={isFetching} className="button-secondary disabled:opacity-50">
+                {isFetching ? 'Refreshing…' : 'Refresh dashboard'}
+              </button>
               <label className="flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300">
                 <span>Theme</span>
                 <select
@@ -562,34 +624,28 @@ function AppContents() {
         <section className="context-strip mb-6">
           <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <div>
-              <div className="context-item"><span className="context-icon">▣</span><span>Data Sources:</span><strong>News + Hackernews + GDELT</strong></div>
+              <div className="context-item"><span className="context-icon">▣</span><span>Verified sources:</span><strong>{dashboard.sources.filter((source) => source.verified).map((source) => source.name).join(', ') || 'None'}</strong></div>
             </div>
-            <div className="context-item"><span className="context-icon">▤</span><span>Records Analyzed:</span><strong>{analytics.totalMentions.toLocaleString()} verified items</strong></div>
-            <div className="context-item"><span className="context-icon green">◷</span><span>Live Refreshed:</span><strong>{lastUpdated.toLocaleTimeString()}</strong></div>
+            <div className="context-item"><span className="context-icon">▤</span><span>Persisted:</span><strong>{(dashboard.record_count ?? analytics.totalMentions).toLocaleString()} · {dashboard.metrics.verified_records.toLocaleString()} live-fetch verified</strong></div>
+            <div className="context-item"><span className="context-icon green">◷</span><span>Last successful sync:</span><strong>{dashboard.last_updated ? new Date(dashboard.last_updated).toLocaleString() : 'Not yet synced'}</strong></div>
           </div>
         </section>
 
-        {isLoading && <div className="mb-6 text-slate-300">Loading live intelligence feed...</div>}
-        {error && <div className="mb-6 text-rose-300">Unable to load dashboard data.</div>}
+        {isLoading && <div className="mb-6 text-slate-300">Loading live provider records...</div>}
+        {error && <div className="mb-6 rounded-lg border border-rose-200 bg-rose-50 p-3 text-rose-700">Unable to reach the data API. Check the backend deployment and API URL.</div>}
 
         <div className="mb-6 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           {[
-            { label: 'Total Mentions', value: analytics.totalMentions.toLocaleString(), change: `+${analyticsRows.length}`, trend: 'up' as const },
-            { label: 'Active Trends', value: analytics.activeTrends.toString(), change: 'Live', trend: 'up' as const },
-            { label: 'Rumours Detected', value: analytics.rumours.toString(), change: `${analytics.negative} negative`, trend: analytics.rumours ? 'down' as const : 'neutral' as const },
-            { label: 'High-Risk Content', value: analytics.highRisk.toString(), change: `${Math.round((analytics.highRisk / Math.max(analyticsRows.length, 1)) * 100)}%`, trend: analytics.highRisk ? 'down' as const : 'neutral' as const },
+            { label: 'Live-fetch verified', value: dashboard.metrics.verified_records.toLocaleString(), change: 'Seen in a successful fetch' },
+            { label: 'Unverified historical', value: dashboard.metrics.unverified_historical_records.toLocaleString(), change: 'Not revalidated upstream' },
+            { label: 'New records · 24h', value: dashboard.metrics.new_records_24h.toLocaleString(), change: 'First collected in last 24h' },
+            { label: 'Verified sources', value: `${dashboard.metrics.active_sources}/${dashboard.metrics.configured_sources}`, change: `${dashboard.metrics.failed_sources} configured source(s) need attention` },
           ].map((metric) => (
             <article key={metric.label} className="panel p-4">
               <div className="flex items-center justify-between text-xs uppercase tracking-[0.18em] text-slate-400">
                 <span>{metric.label}</span>
                 <span
-                  className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
-                    metric.trend === 'up'
-                      ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
-                      : metric.trend === 'down'
-                        ? 'border-rose-500/40 bg-rose-500/10 text-rose-300'
-                        : 'border-slate-500/40 bg-slate-500/10 text-slate-300'
-                  }`}
+                  className="rounded-full border border-slate-500/40 bg-slate-500/10 px-2 py-0.5 text-[10px] font-medium text-slate-300"
                 >
                   {metric.change}
                 </span>
@@ -600,21 +656,22 @@ function AppContents() {
         </div>
 
         <div className="mb-6 grid gap-6 xl:grid-cols-[1.75fr_1fr]">
-          <div className="panel p-4 md:p-5">
+          <div id="live-trends" className="panel p-4 md:p-5">
             <div className="mb-4 flex items-center justify-between">
               <div>
-                <h2 className="text-lg font-semibold text-white">Multi-Platform Trend Momentum</h2>
-                <p className="mt-1 text-sm text-slate-500">How shared topics gain or lose activity across platforms over time.</p>
+                <h2 className="text-lg font-semibold text-white">Observed records by source</h2>
+                <p className="mt-1 text-sm text-slate-500">Counts by UTC hour, using provider timestamps. Not a forecast or velocity estimate.</p>
               </div>
-              <span className="text-xs uppercase tracking-[0.18em] text-cyan-300">Live stream</span>
+              <span className="text-xs uppercase tracking-[0.18em] text-cyan-300">Provider data</span>
             </div>
 
             <div className="h-72">
+              {analytics.momentumSeries.length ? (
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={analytics.momentumSeries}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                  <XAxis dataKey="time" stroke="#64748b" />
-                  <YAxis label={{ value: 'Momentum', angle: -90, position: 'insideLeft', fill: '#64748b' }} stroke="#64748b" />
+                  <XAxis dataKey="time" stroke="#64748b" interval="preserveStartEnd" tick={{ fontSize: 10 }} tickFormatter={(value: string) => `${value.slice(11)}:00`} />
+                  <YAxis label={{ value: 'Records', angle: -90, position: 'insideLeft', fill: '#64748b' }} stroke="#64748b" />
                   <Tooltip
                     contentStyle={{
                       backgroundColor: '#ffffff',
@@ -622,56 +679,53 @@ function AppContents() {
                       borderRadius: '0.75rem',
                     }}
                   />
-                  <Line type="monotone" dataKey="X" name="X / Twitter" stroke="#111827" strokeWidth={2.5} dot={{ r: 3 }} />
-                  <Line type="monotone" dataKey="Reddit" stroke="#f97316" strokeWidth={2.5} dot={{ r: 3 }} />
-                  <Line type="monotone" dataKey="YouTube" stroke="#dc2626" strokeWidth={2.5} dot={{ r: 3 }} />
-                  <Line type="monotone" dataKey="News" stroke="#2563eb" strokeWidth={2.5} dot={{ r: 3 }} />
+                  {analytics.platformData.map((platform, index) => (
+                    <Line key={platform.platform} type="monotone" dataKey={platform.platform} name={platform.platform} stroke={['#111827', '#f97316', '#dc2626', '#2563eb', '#16a34a', '#7c3aed', '#0891b2', '#be123c'][index % 8]} strokeWidth={2.5} dot={{ r: 3 }} />
+                  ))}
                 </LineChart>
               </ResponsiveContainer>
+              ) : (
+                <div className="flex h-full items-center justify-center rounded-md bg-slate-50 p-6 text-center text-sm text-slate-600">
+                  No provider timestamps are available for this chart.
+                </div>
+              )}
             </div>
             <div className="mt-3 flex flex-wrap gap-4 text-xs text-slate-500">
-              {[
-                ['X / Twitter', '#111827'],
-                ['Reddit', '#f97316'],
-                ['YouTube', '#dc2626'],
-                ['News', '#2563eb'],
-              ].map(([label, color]) => <span key={label}><span className="mr-2 inline-block h-2 w-5 rounded-full" style={{ backgroundColor: color }} />{label}</span>)}
+              {analytics.platformData.map((platform, index) => <span key={platform.platform}><span className="mr-2 inline-block h-2 w-5 rounded-full" style={{ backgroundColor: ['#111827', '#f97316', '#dc2626', '#2563eb', '#16a34a', '#7c3aed', '#0891b2', '#be123c'][index % 8] }} />{platform.platform}</span>)}
             </div>
             <div className="mt-5 border-t border-slate-100 pt-4">
               <div className="mb-3 flex items-center justify-between">
                 <h3 className="text-sm font-semibold text-slate-800">Top Trending Topics</h3>
-                <span className="text-xs text-slate-500">Momentum by platform</span>
+                <span className="text-xs text-slate-500">Records matching topic terms</span>
               </div>
               <div className="overflow-x-auto">
                 <table className="min-w-full text-left text-xs">
                   <thead className="text-[10px] uppercase tracking-wide text-slate-500">
                     <tr>
                       <th className="pb-2 pr-3">Topic</th>
-                      <th className="pb-2 pr-3">X</th>
-                      <th className="pb-2 pr-3">Reddit</th>
-                      <th className="pb-2 pr-3">YouTube</th>
-                      <th className="pb-2 pr-3">News</th>
-                      <th className="pb-2">Momentum</th>
+                      {analytics.platformData.map((platform) => <th key={platform.platform} className="pb-2 pr-3">{platform.platform}</th>)}
+                      <th className="pb-2">Matching records</th>
                     </tr>
                   </thead>
                   <tbody>
                     {analytics.topicMomentum.map((topic) => (
                       <tr key={topic.topic} className="border-t border-slate-100">
                         <td className="py-2 pr-3 font-semibold text-slate-700">{topic.topic}</td>
-                        {[topic.x, topic.reddit, topic.youtube, topic.news].map((value, index) => <td key={`${topic.topic}-${index}`} className="py-2 pr-3"><span className={value > 0 ? 'text-blue-600' : 'text-slate-300'}>{value > 0 ? `${value.toLocaleString()} · ${index === 0 || value > 1800 ? 'Rising' : 'Stable'}` : '—'}</span></td>)}
-                        <td className="py-2 font-semibold text-slate-800">{topic.momentum.toLocaleString()} <span className={topic.direction === 'Rising' ? 'text-emerald-600' : topic.direction === 'Stable' ? 'text-amber-600' : 'text-rose-600'}>· {topic.direction}</span></td>
+                        {topic.platforms.map((platform) => <td key={`${topic.topic}-${platform.name}`} className="py-2 pr-3"><span className={platform.count > 0 ? 'text-blue-600' : 'text-slate-300'}>{platform.count || '—'}</span></td>)}
+                        <td className="py-2 font-semibold text-slate-800">{topic.momentum.toLocaleString()}</td>
                       </tr>
                     ))}
+                    {!analytics.topicMomentum.length && <tr><td colSpan={analytics.platformData.length + 2} className="py-6 text-center text-slate-500">No recurring topic terms in the current record sample.</td></tr>}
                   </tbody>
                 </table>
               </div>
             </div>
           </div>
 
-          <div className="panel p-4 md:p-5">
+          <div id="intelligence" className="panel p-4 md:p-5">
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-lg font-semibold text-white">Source status</h2>
-              <span className="text-xs uppercase tracking-[0.18em] text-slate-400">live</span>
+              <span className="text-xs uppercase tracking-[0.18em] text-slate-400">{dashboard.sources.filter((source) => source.verified).length} verified</span>
             </div>
             <div className="space-y-3">
               {dashboard.sources.map((source) => (
@@ -679,27 +733,63 @@ function AppContents() {
                   <div className="flex items-center justify-between gap-3">
                     <span className="font-medium text-slate-100">{source.name}</span>
                     <span className={`rounded-full border px-2 py-1 text-[10px] uppercase tracking-[0.18em] ${getStatusClass(source.status)}`}>
-                      {source.status}
+                      {source.verified ? 'Connected & Verified' : source.status}
                     </span>
                   </div>
                   <p className="mt-2 text-sm text-slate-300">{source.detail}</p>
+                  <div className="mt-3 grid gap-x-4 gap-y-1 text-[11px] text-slate-400 sm:grid-cols-2">
+                    <span>Last attempt: {source.last_attempted_at ? new Date(source.last_attempted_at).toLocaleString() : 'Not run'}</span>
+                    <span>Last success: {source.last_success_at ? new Date(source.last_success_at).toLocaleString() : 'None'}</span>
+                    <span>Latest run: {source.last_attempted_at ? `${source.records_fetched ?? 0} fetched · ${source.records_inserted ?? 0} added` : 'Not run'}</span>
+                    {source.last_attempted_at && <span>Updated: {source.records_updated ?? 0} · duplicates: {source.records_duplicate ?? 0} · failures: {source.records_failed ?? 0}</span>}
+                    <span>Collection: {source.collection_mode ?? 'Request-driven'}</span>
+                    {source.next_scheduled_at && <span>Next scheduled: {new Date(source.next_scheduled_at).toLocaleString()}</span>}
+                  </div>
+                  {source.error_message && <p className="mt-2 break-words text-xs text-rose-400">{source.error_message}</p>}
                 </div>
               ))}
+            </div>
+            <div className="mt-5 border-t border-slate-200 pt-4">
+              <div className="mb-3 flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-slate-800">Recent collection history</h3>
+                <span className="text-[10px] uppercase tracking-wide text-slate-500">Provider runs</span>
+              </div>
+              {syncHistoryQuery.isError && <p role="alert" className="text-xs text-rose-500">Collection history could not be loaded.</p>}
+              {syncHistoryQuery.data?.length ? (
+                <div className="space-y-2">
+                  {syncHistoryQuery.data.map((run) => (
+                    <div key={run.id} className="rounded-lg border border-slate-200 bg-white p-2.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <strong className="truncate text-slate-700">{run.source}</strong>
+                        <span className={run.status === 'Connected' ? 'text-emerald-600' : 'text-amber-600'}>{run.status}</span>
+                      </div>
+                      <div className="mt-1 text-[10px] text-slate-500">
+                        {new Date(run.completed_at).toLocaleString()} · {run.records_fetched} fetched · {run.records_inserted} added · {run.records_duplicate} duplicates · {run.records_failed} failed
+                      </div>
+                      {run.error_message && <p className="mt-1 break-words text-[10px] text-rose-500">{run.error_message}</p>}
+                    </div>
+                  ))}
+                </div>
+              ) : !syncHistoryQuery.isLoading && !syncHistoryQuery.isError ? (
+                <p className="text-xs text-slate-500">No completed collection attempts yet.</p>
+              ) : null}
             </div>
           </div>
         </div>
 
-        <section className="panel mb-6 p-4 md:p-5">
+        <section id="sentiment" className="panel mb-6 p-4 md:p-5">
           <div className="mb-5 flex items-center justify-between">
             <div>
               <h2 className="text-xl font-semibold text-slate-900">Analysis</h2>
-              <p className="mt-1 text-sm text-slate-500">Calculated from the current Live Demo Stream dataset.</p>
+              <p className="mt-1 text-sm text-slate-500">
+                Calculated from the latest dashboard sample (up to 200 records); sentiment is a simple keyword heuristic.
+              </p>
             </div>
-            <span className="text-xs uppercase tracking-[0.16em] text-blue-600">Auto-updating</span>
+            <span className="text-xs uppercase tracking-[0.16em] text-blue-600">Refreshes every 30s</span>
           </div>
           <div className="grid gap-5 xl:grid-cols-2">
             <div className="rounded-lg border border-slate-200 bg-white p-3">
-              <h3 className="mb-2 text-sm font-semibold text-slate-800">Sentiment distribution</h3>
+              <h3 className="mb-2 text-sm font-semibold text-slate-800">Keyword sentiment estimate</h3>
               <div className="h-52">
                 <ResponsiveContainer width="100%" height="100%">
                   <PieChart>
@@ -729,45 +819,43 @@ function AppContents() {
             <div className="rounded-lg border border-slate-200 bg-white p-3">
               <h3 className="mb-2 text-sm font-semibold text-slate-800">Engagement trend</h3>
               <div className="h-60">
+                {analytics.engagementTrend.length ? (
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={analytics.engagementTrend}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                    <XAxis dataKey="time" stroke="#64748b" />
+                    <XAxis dataKey="time" stroke="#64748b" interval="preserveStartEnd" tick={{ fontSize: 10 }} tickFormatter={(value: string) => `${value.slice(11)}:00`} />
                     <YAxis stroke="#64748b" />
                     <Tooltip />
                     <Line type="monotone" dataKey="engagement" stroke="#2563eb" strokeWidth={2} dot={{ r: 3 }} />
                   </LineChart>
                 </ResponsiveContainer>
+                ) : (
+                  <div className="flex h-full items-center justify-center rounded-md bg-slate-50 p-6 text-center text-sm text-slate-600">
+                    No interaction metrics were returned for timestamped records.
+                  </div>
+                )}
               </div>
             </div>
             <div className="rounded-lg border border-slate-200 bg-white p-3">
-              <h3 className="mb-2 text-sm font-semibold text-slate-800">Misinformation risk distribution</h3>
-              <div className="h-60">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={analytics.riskData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                    <XAxis dataKey="name" stroke="#64748b" />
-                    <YAxis allowDecimals={false} stroke="#64748b" />
-                    <Tooltip />
-                    <Bar dataKey="value" fill="#dc2626" radius={[4, 4, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
+              <h3 className="mb-2 text-sm font-semibold text-slate-800">Claim verification</h3>
+              <div className="flex h-60 items-center justify-center rounded-md bg-slate-50 p-6 text-center text-sm text-slate-600">
+                No independent claim-verification model is configured. Content is not scored as true, false, safe, or risky.
               </div>
             </div>
           </div>
         </section>
 
-        <section className="panel mb-6 p-4 md:p-5">
+        <section id="source-comparison" className="panel mb-6 p-4 md:p-5">
           <div className="mb-5 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
             <div>
               <div className="flex items-center gap-3">
                 <h2 className="text-xl font-semibold text-slate-900">Multi-Platform Social Media Analytics</h2>
-                <span className="rounded-full border border-blue-200 bg-blue-50 px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-blue-700">4 sources</span>
+                <span className="rounded-full border border-blue-200 bg-blue-50 px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-blue-700">{analytics.platformData.length} sources</span>
               </div>
-              <p className="mt-1 text-sm text-slate-500">Compare activity, sentiment, engagement, and misinformation risk across the live stream.</p>
+              <p className="mt-1 text-sm text-slate-500">Compare counts, available engagement, and keyword sentiment from the latest dashboard sample (up to 200 records). Missing metrics are not inferred.</p>
             </div>
             <div className="flex flex-wrap gap-2 text-xs text-slate-500">
-              {['X', 'Reddit', 'YouTube', 'News'].map((platform) => <span key={platform} className="platform-label"><span className={`platform-icon platform-${platform.toLowerCase()}`}>{platform === 'YouTube' ? '▶' : platform === 'Reddit' ? '●' : platform === 'X' ? '𝕏' : 'N'}</span>{platform}</span>)}
+              {analytics.platformData.map(({ platform }) => <span key={platform} className="platform-label"><span className={`platform-icon platform-${platform.toLowerCase()}`}>{platform === 'YouTube' ? '▶' : platform === 'Reddit' ? '●' : platform === 'X' ? '𝕏' : platform === 'Instagram' ? '◎' : platform === 'Facebook' ? 'f' : platform === 'LinkedIn' ? 'in' : 'N'}</span>{platform}</span>)}
             </div>
           </div>
           <div className="grid gap-5 xl:grid-cols-2">
@@ -803,54 +891,44 @@ function AppContents() {
               </div>
             </div>
             <div className="viz-card">
-              <h3 className="viz-title">Platform-wise misinformation risk</h3>
-              <div className="h-64">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={analytics.platformData}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
-                    <XAxis dataKey="platform" stroke="#64748b" />
-                    <YAxis allowDecimals={false} stroke="#64748b" />
-                    <Tooltip />
-                    <Bar dataKey="lowRisk" name="Low risk" fill="#16a34a" radius={[3, 3, 0, 0]} />
-                    <Bar dataKey="mediumRisk" name="Medium risk" fill="#d97706" radius={[3, 3, 0, 0]} />
-                    <Bar dataKey="highRisk" name="High risk" fill="#dc2626" radius={[3, 3, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
+              <h3 className="viz-title">Risk scoring</h3>
+              <div className="flex h-64 items-center justify-center rounded-md bg-slate-50 p-6 text-center text-sm text-slate-600">
+                Not available: no independent risk classifier is connected.
               </div>
             </div>
             <div className="viz-card">
               <h3 className="viz-title">Platform contribution</h3>
-              <div className="grid items-center gap-3 sm:grid-cols-[1fr_1fr]">
+              {analytics.platformContribution.length ? <div className="grid items-center gap-3 sm:grid-cols-[1fr_1fr]">
                 <div className="h-56">
                   <ResponsiveContainer width="100%" height="100%">
                     <PieChart>
                       <Pie data={analytics.platformContribution} dataKey="value" nameKey="name" innerRadius={52} outerRadius={78} paddingAngle={3}>
-                        {analytics.platformContribution.map((entry, index) => <Cell key={entry.name} fill={['#111827', '#ff4500', '#dc2626', '#2563eb'][index]} />)}
+                        {analytics.platformContribution.map((entry, index) => <Cell key={entry.name} fill={['#111827', '#ff4500', '#dc2626', '#2563eb', '#16a34a', '#7c3aed', '#0891b2', '#be123c'][index % 8]} />)}
                       </Pie>
                       <Tooltip />
                     </PieChart>
                   </ResponsiveContainer>
                 </div>
-                <div className="space-y-2 text-xs">{analytics.platformContribution.map((item, index) => <div key={item.name} className="flex items-center justify-between"><span className="flex items-center gap-2 text-slate-600"><span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: ['#111827', '#ff4500', '#dc2626', '#2563eb'][index] }} />{item.name}</span><strong className="text-slate-800">{Math.round((item.value / Math.max(analytics.engagement, 1)) * 100)}%</strong></div>)}</div>
-              </div>
+                <div className="space-y-2 text-xs">{analytics.platformContribution.map((item, index) => <div key={item.name} className="flex items-center justify-between"><span className="flex items-center gap-2 text-slate-600"><span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: ['#111827', '#ff4500', '#dc2626', '#2563eb', '#16a34a', '#7c3aed', '#0891b2', '#be123c'][index % 8] }} />{item.name}</span><strong className="text-slate-800">{analytics.engagement === null ? 'Not reported' : `${Math.round((item.value / Math.max(analytics.engagement, 1)) * 100)}%`}</strong></div>)}</div>
+              </div> : <p className="py-12 text-center text-sm text-slate-500">No interaction metrics have been reported by the available sources.</p>}
             </div>
           </div>
           <div className="viz-card mt-5">
             <div className="mb-3 flex items-center justify-between">
               <div>
-                <h3 className="viz-title">Rumour spread across platforms</h3>
-                <p className="text-xs text-slate-500">Same claim path, ordered by observed propagation sequence.</p>
+                <h3 className="viz-title">Records by source</h3>
+                <p className="text-xs text-slate-500">Counts in the latest dashboard sample (up to 200 items); no cross-platform propagation is inferred.</p>
               </div>
-              <span className="text-xs font-semibold text-blue-600">Reddit → X → YouTube → News</span>
+              <span className="text-xs font-semibold text-blue-600">{analytics.totalMentions} records</span>
             </div>
             <div className="space-y-3">
-              {analytics.rumourSpread.map((item, index) => (
+              {analytics.platformData.map((item) => (
                 <div key={item.platform} className="grid items-center gap-3 md:grid-cols-[100px_1fr_72px_72px_72px]">
                   <div className="flex items-center gap-2 text-sm font-semibold text-slate-700"><span className={`platform-icon platform-${item.platform.toLowerCase()}`}>{item.platform === 'YouTube' ? '▶' : item.platform === 'Reddit' ? '●' : item.platform === 'X' ? '𝕏' : 'N'}</span>{item.platform}</div>
-                  <div className="h-3 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-blue-500" style={{ width: `${Math.min(100, 24 + index * 19 + item.mentions * 10)}%` }} /></div>
-                  <span className="text-xs text-slate-500">{item.mentions} mentions</span>
-                  <span className="text-xs font-semibold text-blue-600">{item.velocity}</span>
-                  <span className={`text-xs font-semibold ${riskTone(item.risk)}`}>{item.risk}/100 risk</span>
+                  <div className="h-3 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-blue-500" style={{ width: `${Math.min(100, item.value / Math.max(...analytics.platformData.map((row) => row.value), 1) * 100)}%` }} /></div>
+                  <span className="text-xs text-slate-500">{item.value} records</span>
+                  <span className="text-xs font-semibold text-blue-600">{item.engagement?.toLocaleString() ?? 'Not reported'} known interactions</span>
+                  <span className="text-xs text-slate-500">Risk not assessed</span>
                 </div>
               ))}
             </div>
@@ -858,14 +936,32 @@ function AppContents() {
         </section>
 
         <div className="mb-6 grid gap-6 xl:grid-cols-[1.2fr_0.8fr]">
-          <div className="panel p-4 md:p-5">
+          <div id="topics" className="panel p-4 md:p-5">
             <div className="mb-4 flex items-center justify-between">
               <div>
                 <h2 className="text-lg font-semibold text-white">Trending Topics</h2>
-                <p className="mt-1 text-sm text-slate-500">Topic frequency and velocity calculated from the stream.</p>
+                <p className="mt-1 text-sm text-slate-500">Topic frequency is counted from normalized fetched content; velocity is not available.</p>
               </div>
               <span className="text-xs uppercase tracking-[0.18em] text-blue-600">signal map</span>
             </div>
+            <form className="mb-3 flex flex-wrap gap-2" onSubmit={(event) => {
+              event.preventDefault()
+              const keyword = keywordInput.trim()
+              if (keyword) addTrackedKeyword.mutate(keyword)
+            }}>
+              <input aria-label="Keyword to track" value={keywordInput} onChange={(event) => setKeywordInput(event.target.value)} maxLength={100} className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900" placeholder="Add a keyword to track" />
+              <button type="submit" disabled={!keywordInput.trim() || addTrackedKeyword.isPending} className="button-primary disabled:opacity-50">
+                {addTrackedKeyword.isPending ? 'Saving…' : 'Track keyword'}
+              </button>
+            </form>
+            {addTrackedKeyword.isError && <p role="alert" className="mb-3 text-sm text-rose-600">Could not save this keyword. It may already be tracked or the API may be unavailable.</p>}
+            {trackedKeywordsQuery.isError && <p role="alert" className="mb-3 text-sm text-rose-600">Tracked keywords could not be loaded from the API.</p>}
+            {trackedKeywordsQuery.data?.length ? (
+              <div className="mb-3 flex flex-wrap gap-2">
+                {trackedKeywordsQuery.data.map((item) => <span key={item.id} className="rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs text-blue-800">{item.keyword}</span>)}
+              </div>
+            ) : null}
+            <p className="mb-4 text-xs text-slate-500">Tracked terms are added to keyword-search providers and sampled on their next successful sync.</p>
             <div className="overflow-x-auto">
               <table className="min-w-full border-separate border-spacing-y-2 text-left">
                 <thead>
@@ -882,12 +978,12 @@ function AppContents() {
                     <tr key={trend.topic} className="rounded-xl bg-slate-900/80 text-sm text-slate-200">
                       <td className="rounded-l-xl px-3 py-3">
                         <div className="font-medium text-white">{trend.topic}</div>
-                        <div className="text-xs text-slate-400">{trend.mentions > 0 ? 'Increasing activity' : 'Monitoring'}</div>
+                        <div className="text-xs text-slate-400">Observed in fetched content</div>
                       </td>
                       <td className="px-3 py-3">{trend.mentions.toLocaleString()}</td>
                       <td className="px-3 py-3">{trend.sentiment}%</td>
-                      <td className="px-3 py-3">{trend.risk}%</td>
-                      <td className="rounded-r-xl px-3 py-3">{trend.velocity}x</td>
+                      <td className="px-3 py-3">Not assessed</td>
+                      <td className="rounded-r-xl px-3 py-3">Not available</td>
                     </tr>
                   ))}
                 </tbody>
@@ -921,12 +1017,17 @@ function AppContents() {
         </div>
 
         <div className="mb-6 grid gap-6 xl:grid-cols-[0.95fr_1.05fr]">
-          <div className="panel p-4 md:p-5">
+          <div id="alerts" className="panel p-4 md:p-5">
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-lg font-semibold text-white">Risk alerts</h2>
               <span className="text-xs uppercase tracking-[0.18em] text-rose-300">priority</span>
             </div>
             <div className="space-y-3">
+              {dashboard.alerts.length === 0 && (
+                <p className="rounded-xl border border-slate-700 bg-slate-900/70 p-3 text-sm text-slate-300">
+                  No verified risk-alerting model is configured. No claims are being classified.
+                </p>
+              )}
               {dashboard.alerts.map((alert) => (
                 <div key={`${alert.title}-${alert.source}`} className="rounded-xl border border-slate-700 bg-slate-900/70 p-3">
                   <div className="flex items-center justify-between gap-3">
@@ -948,34 +1049,40 @@ function AppContents() {
             </div>
           </div>
 
-          <div className="panel p-4 md:p-5">
+          <div id="content-feed" className="panel p-4 md:p-5">
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-lg font-semibold text-white">Live intelligence feed</h2>
-              <span className="text-xs uppercase tracking-[0.18em] text-cyan-300">normalized</span>
+              <span className="text-xs uppercase tracking-[0.18em] text-cyan-300">Fetched records</span>
             </div>
             <div className="space-y-3">
+              {dashboard.feed.length === 0 && (
+                <p className="rounded-xl border border-slate-700 bg-slate-900/70 p-3 text-sm text-slate-300">
+                  No source records are available. Configure provider credentials or check the source sync errors.
+                </p>
+              )}
               {dashboard.feed.map((entry) => (
                 <a
-                  key={`${entry.source}-${entry.title}`}
-                  href={entry.url}
+                  key={`${entry.source}-${entry.url ?? entry.title}`}
+                  href={entry.url ?? undefined}
                   target="_blank"
                   rel="noreferrer"
-                  className="block rounded-xl border border-slate-700 bg-slate-900/75 p-3 transition hover:border-cyan-400/40 hover:bg-slate-800"
+                  className={`block rounded-xl border border-slate-700 bg-slate-900/75 p-3 transition ${entry.url ? 'hover:border-cyan-400/40 hover:bg-slate-800' : ''}`}
                 >
                   <div className="mb-2 flex items-center justify-between gap-3">
                     <span className="rounded-full border border-cyan-500/30 bg-cyan-500/10 px-2 py-1 text-[10px] uppercase tracking-[0.18em] text-cyan-200">
                       {entry.source}
                     </span>
-                    <span className="text-xs text-slate-400">{new Date(entry.timestamp).toLocaleString()}</span>
+                    <span className="text-xs text-slate-400">{entry.timestamp ? new Date(entry.timestamp).toLocaleString() : 'Timestamp unavailable'}</span>
                   </div>
                   <h3 className="text-base font-semibold text-white">{entry.title}</h3>
                   <p className="mt-2 text-sm text-slate-300">{entry.text}</p>
                   <div className="mt-3 flex flex-wrap items-center gap-3 text-xs text-slate-400">
-                    <span>By {entry.author}</span>
-                    <span>Lat/Long: {entry.location}</span>
-                    <span>{entry.likes.toLocaleString()} likes</span>
-                    <span>{entry.comments.toLocaleString()} comments</span>
-                    <span>{entry.views.toLocaleString()} views</span>
+                    <span>By {entry.author ?? 'Not provided by source'}{entry.author_verified === true ? ' · platform-verified badge' : ' · identity not verified'}</span>
+                    {entry.location && <span>Source location: {entry.location}</span>}
+                    {entry.likes !== null && <span>{entry.likes.toLocaleString()} likes/upvotes</span>}
+                    {entry.comments !== null && <span>{entry.comments.toLocaleString()} comments</span>}
+                    {entry.shares != null && <span>{entry.shares.toLocaleString()} shares</span>}
+                    {entry.views !== null && <span>{entry.views.toLocaleString()} views</span>}
                   </div>
                 </a>
               ))}
@@ -986,20 +1093,20 @@ function AppContents() {
             <div className="mb-5 flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
               <div>
                 <div className="flex items-center gap-2">
-                  <h2 className="text-xl font-semibold text-white">Live Social Media Intelligence</h2>
-                  <span className="live-pulse rounded-full border border-emerald-400/40 bg-emerald-500/10 px-2 py-1 text-[10px] uppercase tracking-[0.18em] text-emerald-300">Live</span>
+                  <h2 className="text-xl font-semibold text-white">Social Media Intelligence</h2>
+                  <span className={`rounded-full border px-2 py-1 text-[10px] uppercase tracking-[0.18em] ${dashboard.feed.length ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-300' : 'border-slate-400/40 bg-slate-500/10 text-slate-500'}`}>{dashboard.feed.length ? dashboard.banner : 'No records'}</span>
                 </div>
-                <p className="mt-1 text-sm text-slate-400">Live Demo Stream · structured events refresh every 3.5 seconds.</p>
+                <p className="mt-1 text-sm text-slate-400">{dashboard.status_message}</p>
               </div>
               <div className="flex flex-wrap items-center gap-3">
-                <span className="text-xs text-slate-500">Updated {lastUpdated.toLocaleTimeString()}</span>
+                <span className="text-xs text-slate-500">{dashboard.last_updated ? `Last source sync ${new Date(dashboard.last_updated).toLocaleTimeString()}` : 'No successful source sync yet'}</span>
                 <button type="button" onClick={() => setFeedPaused((paused) => !paused)} className="button-secondary">
-                  {feedPaused ? 'Resume live feed' : 'Pause live feed'}
+                  {feedPaused ? 'Resume updates' : 'Pause updates'}
                 </button>
               </div>
             </div>
             <div className="mb-4 flex flex-wrap gap-2">
-              {['All', 'X', 'Reddit', 'YouTube', 'News'].map((platform) => (
+              {['All', ...new Set(streamRows.map((item) => item.platform))].map((platform) => (
                 <button key={platform} type="button" onClick={() => setPlatformFilter(platform)} className={platformFilter === platform ? 'filter-button active' : 'filter-button'}>{platform}</button>
               ))}
               <span className="mx-1 border-l border-slate-300" />
@@ -1007,9 +1114,23 @@ function AppContents() {
                 <button key={sentiment} type="button" onClick={() => setSentimentFilter(sentiment)} className={sentimentFilter === sentiment ? 'filter-button active' : 'filter-button'}>{sentiment}</button>
               ))}
             </div>
+            <div className="mb-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <input aria-label="Search feed" value={feedSearch} onChange={(event) => setFeedSearch(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900" placeholder="Search post text or author" />
+              <label className="flex items-center gap-2 text-xs text-slate-500">From <input aria-label="Feed start date" type="date" value={feedStartDate} onChange={(event) => setFeedStartDate(event.target.value)} className="min-w-0 rounded-lg border border-slate-300 px-2 py-2 text-sm text-slate-900" /></label>
+              <label className="flex items-center gap-2 text-xs text-slate-500">To <input aria-label="Feed end date" type="date" value={feedEndDate} onChange={(event) => setFeedEndDate(event.target.value)} className="min-w-0 rounded-lg border border-slate-300 px-2 py-2 text-sm text-slate-900" /></label>
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                <span>{filteredStreamRows.length} matching records</span>
+                <div className="flex items-center gap-2">
+                  <button type="button" disabled={visibleFeedPage <= 1} onClick={() => setFeedPage((page) => Math.max(1, page - 1))} className="button-secondary disabled:opacity-40">Previous</button>
+                  <span>{visibleFeedPage}/{feedPageCount}</span>
+                  <button type="button" disabled={visibleFeedPage >= feedPageCount} onClick={() => setFeedPage((page) => Math.min(feedPageCount, page + 1))} className="button-secondary disabled:opacity-40">Next</button>
+                </div>
+              </div>
+            </div>
+            <p className="mb-3 text-xs text-slate-500">Feed filters apply to the latest 200 dashboard records. The posts API supports pagination across persisted records.</p>
             <div className="grid gap-3">
-              {filteredStreamRows.map((signal, index) => (
-                <article key={`${signal.platform}-${signal.topic}-${signal.timestamp}`} className={`stream-row rounded-xl border border-slate-200 bg-white p-4 transition ${index === 0 && !feedPaused ? 'new-event' : ''}`}>
+              {paginatedStreamRows.map((signal) => (
+                <article key={`${signal.platform}-${signal.url ?? signal.headline}`} className="stream-row rounded-xl border border-slate-200 bg-white p-4 transition">
                   <div className="flex items-start justify-between gap-3">
                     <div>
                       <div className="flex items-center gap-2 text-xs uppercase tracking-[0.16em] text-blue-600">
@@ -1018,103 +1139,78 @@ function AppContents() {
                       </div>
                       <h3 className="mt-2 text-base font-semibold text-slate-900">{signal.headline}</h3>
                     </div>
-                    <span className="text-xs text-slate-500">{new Date(signal.timestamp).toLocaleTimeString()} UTC</span>
+                    <span className="text-xs text-slate-500">{signal.timestamp ? new Date(signal.timestamp).toLocaleString() : 'Timestamp unavailable'}</span>
                   </div>
                   <div className="mt-3 flex flex-wrap gap-x-5 gap-y-2 text-xs text-slate-600">
                     <span>Source: <strong>{signal.author}</strong></span>
                     <span>Topic: <strong>{signal.topic}</strong></span>
-                    <span>Location: <strong>{signal.location}</strong></span>
-                    <span>Credibility: <strong>{signal.credibility}</strong></span>
-                    <span>Risk: <strong className={riskTone(signal.risk)}>{signal.risk}/100</strong></span>
+                    {signal.location !== 'Not provided by source' && <span>Source location: <strong>{signal.location}</strong></span>}
+                    <span>Identity: <strong>{signal.credibility}</strong></span>
+                    <span>Record status: <strong>{signal.verificationStatus}</strong></span>
+                    <span>Risk: <strong>Not assessed</strong></span>
                   </div>
                   <div className="mt-4 grid grid-cols-2 gap-3 text-sm sm:grid-cols-6">
-                    <div><div className="metric-label">Engagement</div><div className="metric-value">{signal.engagement.toLocaleString()}</div></div>
-                    <div><div className="metric-label">Likes/upvotes</div><div className="metric-value">{signal.likes.toLocaleString()}</div></div>
-                    <div><div className="metric-label">Comments</div><div className="metric-value">{signal.comments.toLocaleString()}</div></div>
-                    <div><div className="metric-label">Shares</div><div className="metric-value">{signal.shares.toLocaleString()}</div></div>
-                    <div><div className="metric-label">Sentiment</div><div className="metric-value text-emerald-600">{signal.sentiment}</div></div>
+                    <div><div className="metric-label">Known interactions</div><div className="metric-value">{signal.engagement?.toLocaleString() ?? 'Not provided'}</div></div>
+                    <div><div className="metric-label">Likes/upvotes</div><div className="metric-value">{signal.likes?.toLocaleString() ?? 'Not provided'}</div></div>
+                    <div><div className="metric-label">Comments</div><div className="metric-value">{signal.comments?.toLocaleString() ?? 'Not provided'}</div></div>
+                    <div><div className="metric-label">Shares</div><div className="metric-value">{signal.shares?.toLocaleString() ?? 'Not provided'}</div></div>
+                    <div><div className="metric-label">Keyword sentiment</div><div className="metric-value">{signal.sentiment} estimate</div></div>
                     <div><div className="metric-label">Velocity</div><div className="metric-value text-blue-600">{signal.velocity}</div></div>
                   </div>
                 </article>
               ))}
+              {!paginatedStreamRows.length && (
+                <p className="rounded-xl border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500">
+                  {dashboard.feed.length ? 'No records match these filters.' : 'No source records are available yet.'}
+                </p>
+              )}
             </div>
           </section>
 
-          <section className="mb-6 grid gap-6 xl:grid-cols-[1.45fr_0.55fr]">
-            <div className="panel p-4 md:p-5">
-              <div className="mb-5 flex items-center justify-between">
-                <div>
-                  <h2 className="text-xl font-semibold text-white">Fake Rumour Detection</h2>
-                  <p className="mt-1 text-sm text-slate-400">Claim-level verification across text, image, video, and social content.</p>
-                  <div className="mt-3 flex flex-wrap gap-4 text-xs text-slate-500">
-                    <span>Total rumours <strong className="text-slate-800">{analytics.rumours}</strong></span>
-                    <span>Verified <strong className="text-emerald-600">{analytics.positive}</strong></span>
-                    <span>Suspicious <strong className="text-amber-600">{analytics.neutral}</strong></span>
-                    <span>Unverified <strong className="text-slate-700">{analytics.negative}</strong></span>
-                    <span>High-risk <strong className="text-rose-600">{analytics.highRisk}</strong></span>
-                  </div>
-                </div>
-                <span className="rounded-full border border-violet-400/30 bg-violet-500/10 px-3 py-1 text-xs uppercase tracking-[0.16em] text-violet-300">AI triage</span>
+          <div className="space-y-4">
+          <section id="risk-analysis" className="panel mb-6 p-4 md:p-5">
+            <div className="mb-4 flex items-center justify-between">
+              <div>
+                <h2 className="text-xl font-semibold text-slate-900">Claim analysis</h2>
+                <p className="mt-1 text-sm text-slate-500">Search related public news coverage; this does not determine truth.</p>
               </div>
-              <div className="space-y-3">
-                {rumours.map((rumour) => (
-                  <article key={rumour.claim} className="rounded-xl border border-slate-700 bg-slate-900/70 p-4">
-                    <div className="flex flex-col gap-4 lg:flex-row lg:items-center">
-                      <RiskGauge score={rumour.risk} label="Risk" />
-                      <div className="min-w-0 flex-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className={`rounded-full border px-2 py-1 text-[10px] uppercase tracking-[0.16em] ${statusTone(rumour.status)}`}>{rumour.status}</span>
-                          <span className="text-xs text-slate-500">{rumour.type}</span>
-                        </div>
-                        <h3 className="mt-2 text-sm font-semibold leading-6 text-white">{rumour.claim}</h3>
-                        <div className="mt-3 flex flex-wrap items-center gap-1 text-[10px] uppercase tracking-wide text-slate-500">
-                          {['Claim', 'Source verification', 'Cross-platform matching', 'Media verification', 'Risk assessment', 'Final verdict'].map((step, stepIndex) => <span key={step} className="flex items-center gap-1"><span className={stepIndex < 4 ? 'text-blue-600' : 'text-slate-500'}>{step}</span>{stepIndex < 5 && <span>→</span>}</span>)}
-                        </div>
-                        <p className="mt-2 text-xs leading-5 text-slate-400"><span className="text-slate-300">Evidence:</span> {rumour.evidence}</p>
-                        <div className="mt-3 grid grid-cols-2 gap-3 text-xs sm:grid-cols-4">
-                          <span>Misinfo <strong className={riskTone(rumour.misinformation)}>{rumour.misinformation}%</strong></span>
-                          <span>Confidence <strong className="text-cyan-300">{rumour.confidence}%</strong></span>
-                          <span>Credibility <strong className="text-slate-200">{rumour.credibility}</strong></span>
-                          <span>Matched on <strong className="text-violet-300">{rumour.platforms} platforms</strong></span>
-                        </div>
-                      </div>
-                    </div>
+              <span className="rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs uppercase tracking-wide text-blue-800">GDELT search</span>
+            </div>
+            <form onSubmit={(event) => {
+              event.preventDefault()
+              const claim = claimText.trim()
+              if (claim.length >= 8) claimEvidenceQuery.mutate(claim)
+            }}>
+              <label htmlFor="claim-text" className="mb-2 block text-sm font-medium text-slate-700">Claim text</label>
+              <textarea id="claim-text" value={claimText} onChange={(event) => setClaimText(event.target.value)} minLength={8} maxLength={500} required rows={3} className="w-full rounded-lg border border-slate-300 p-3 text-sm text-slate-900 outline-none focus:border-blue-500" placeholder="Enter a claim to search related public news coverage." />
+              <div className="mt-3 flex flex-wrap items-center gap-3">
+                <button type="submit" disabled={claimEvidenceQuery.isPending || claimText.trim().length < 8} className="button-primary disabled:cursor-not-allowed disabled:opacity-50">
+                  {claimEvidenceQuery.isPending ? 'Searching…' : 'Search related coverage'}
+                </button>
+                <span className="text-xs text-slate-500">Results are related reporting, not supporting or contradicting evidence.</span>
+              </div>
+            </form>
+            {claimEvidenceQuery.isError && <p role="alert" className="mt-4 rounded-md bg-rose-50 p-3 text-sm text-rose-700">Could not retrieve public coverage. Check API connectivity and GDELT availability.</p>}
+            {claimEvidenceQuery.data && (
+              <div className="mt-4 space-y-3">
+                <p className="rounded-md border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">{claimEvidenceQuery.data.disclaimer}</p>
+                {claimEvidenceQuery.data.evidence.length ? claimEvidenceQuery.data.evidence.map((item) => (
+                  <article key={item.url} className="rounded-lg border border-slate-200 p-3">
+                    <a href={item.url} target="_blank" rel="noreferrer" className="font-medium text-blue-700 hover:underline">{item.title}</a>
+                    <div className="mt-1 text-xs text-slate-500">{item.source ?? 'Publisher unavailable'} · {item.published_at ? new Date(item.published_at).toLocaleString() : 'Date unavailable'} · Retrieved via GDELT</div>
                   </article>
-                ))}
+                )) : <p className="text-sm text-slate-600">No related coverage was returned for this search.</p>}
               </div>
-            </div>
-
-            <div className="panel p-4 md:p-5">
-              <h2 className="text-lg font-semibold text-white">Risk distribution</h2>
-              <p className="mt-1 text-sm text-slate-400">Current claim queue by severity.</p>
-              <div className="mt-3 h-56">
-                <ResponsiveContainer width="100%" height="100%">
-                  <PieChart>
-                    <Pie data={riskDistribution} dataKey="value" nameKey="name" innerRadius={52} outerRadius={78} paddingAngle={4}>
-                      {riskDistribution.map((entry) => <Cell key={entry.name} fill={entry.color} />)}
-                    </Pie>
-                    <Tooltip contentStyle={{ backgroundColor: '#020817', border: '1px solid #334155', borderRadius: '0.75rem' }} />
-                  </PieChart>
-                </ResponsiveContainer>
-              </div>
-              <div className="space-y-2">
-                {riskDistribution.map((item) => (
-                  <div key={item.name} className="flex items-center justify-between text-sm">
-                    <span className="flex items-center gap-2 text-slate-300"><span className="h-2 w-2 rounded-full" style={{ backgroundColor: item.color }} />{item.name}</span>
-                    <span className="font-medium text-slate-100">{item.value}%</span>
-                  </div>
-                ))}
-              </div>
-            </div>
+            )}
           </section>
 
-          <section className="panel mb-6 p-4 md:p-5">
+          <section id="multimodal-lab" className="panel mb-6 p-4 md:p-5">
             <div className="mb-5 flex flex-col gap-2 md:flex-row md:items-center md:justify-between">
               <div>
-                <h2 className="text-xl font-semibold text-slate-900">Fake Rumour &amp; Media Verification</h2>
-                <p className="mt-1 text-sm text-slate-500">Upload an image or video for a transparent demo analysis. No file leaves this browser.</p>
+                <h2 className="text-xl font-semibold text-slate-900">Deepfake Detection</h2>
+                <p className="mt-1 text-sm text-slate-500">Runs the configured Apache-2.0 image classifier on the backend; results are model scores, not proof.</p>
               </div>
-              <span className="rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs uppercase tracking-[0.16em] text-blue-700">Demo analysis engine</span>
+              <span className="rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs uppercase tracking-[0.16em] text-blue-700">Local model inference</span>
             </div>
             <label
               htmlFor="media-upload"
@@ -1130,7 +1226,9 @@ function AppContents() {
             </label>
             <div className="mt-4 grid gap-5 lg:grid-cols-[0.8fr_1.2fr]">
               <div className="rounded-lg border border-slate-200 bg-slate-50 p-3">
-                {selectedFile && previewUrl ? (
+                {cameraStream ? (
+                  <video ref={cameraVideoRef} muted playsInline className="max-h-56 w-full rounded-md bg-slate-900 object-contain" />
+                ) : selectedFile && previewUrl ? (
                   selectedFile.type.startsWith('video/')
                     ? <video src={previewUrl} controls className="max-h-56 w-full rounded-md bg-slate-900 object-contain" />
                     : <img src={previewUrl} alt="Uploaded media preview" className="max-h-56 w-full rounded-md object-contain" />
@@ -1143,142 +1241,67 @@ function AppContents() {
                   <div>Type: <strong className="text-slate-700">{selectedFile?.type || '—'}</strong></div>
                   <div>Status: <strong className="text-blue-700">{uploadStatus}</strong></div>
                 </div>
-                <button type="button" disabled={!selectedFile} onClick={analyzeMedia} className="button-primary mt-4 w-full disabled:cursor-not-allowed disabled:opacity-40">Analyze Media</button>
+                {uploadError && <p role="alert" className="mt-3 rounded-md bg-rose-50 p-2 text-sm text-rose-700">{uploadError}</p>}
+                <div className="mt-4 grid grid-cols-2 gap-2">
+                  <button type="button" disabled={!selectedFile || isAnalyzing || !!cameraStream} onClick={analyzeMedia} className="button-primary disabled:cursor-not-allowed disabled:opacity-40">
+                    {isAnalyzing ? 'Analyzing…' : 'Analyze media'}
+                  </button>
+                  {cameraStream
+                    ? <button type="button" onClick={stopCamera} className="button-secondary">Stop camera</button>
+                    : <button type="button" disabled={isAnalyzing} onClick={startCamera} className="button-secondary disabled:opacity-40">Start camera</button>}
+                </div>
               </div>
               <div className="rounded-lg border border-slate-200 bg-white p-4">
-                <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-                  <RiskGauge score={analysis.risk} label="Risk score" />
-                  <div>
-                    <div className="text-sm text-slate-500">{selectedFile ? analysis.asset : 'No upload selected — showing reference analysis'}</div>
-                    <h3 className={`mt-1 text-lg font-semibold ${riskTone(analysis.risk)}`}>{analysis.risk}/100 · {analysis.level} RISK</h3>
-                    <p className="mt-2 text-sm text-slate-600">{analysis.verdict}</p>
-                  </div>
-                </div>
-                <div className="mt-4 grid gap-3 sm:grid-cols-2">
-                  {[
-                    ['Fake probability', `${analysis.manipulation}%`],
-                    ['Authenticity score', `${analysis.authenticity}%`],
-                    ['Manipulation probability', `${analysis.manipulation}%`],
-                    ['Deepfake probability', `${analysis.deepfake}%`],
-                    ['Source credibility', analysis.source],
-                    ['Metadata anomaly', analysis.metadata],
-                    ['Visual anomaly', analysis.visual],
-                    ['Reverse/source verification', 'Not matched to a verified source'],
-                  ].map(([label, value]) => <div key={label} className="rounded-md border border-slate-100 bg-slate-50 px-3 py-2"><div className="text-xs text-slate-500">{label}</div><div className="mt-1 text-sm font-medium text-slate-800">{value}</div></div>)}
-                </div>
-                {analysis.mediaType === 'Video' && <div className="mt-4 border-t border-slate-100 pt-4"><div className="mb-2 flex justify-between text-xs text-slate-500"><span>Frame anomaly timeline</span><span>{analysis.suspiciousFrames}% suspicious frames</span></div><div className="flex h-5 gap-1 overflow-hidden rounded bg-slate-100">{Array.from({ length: 24 }, (_, index) => <span key={index} className={`flex-1 ${index % 5 === 0 || index > 16 ? 'bg-rose-400' : 'bg-emerald-200'}`} />)}</div><div className="mt-2 text-xs text-slate-500">Face manipulation: {analysis.faceManipulation}% · Audio-video sync risk: {analysis.syncRisk}%</div></div>}
+                {uploadedAnalysis ? (
+                  <>
+                    <div className="flex flex-wrap items-baseline justify-between gap-2">
+                      <h3 className="text-lg font-semibold text-slate-900">{uploadedAnalysis.classification}</h3>
+                      <span className="text-sm text-slate-600">Deepfake score {uploadedAnalysis.deepfake_score.toFixed(2)}%</span>
+                    </div>
+                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                      <div className="rounded-md bg-slate-50 p-3"><div className="metric-label">Model confidence (uncalibrated)</div><div className="metric-value">{uploadedAnalysis.confidence.toFixed(2)}%</div></div>
+                      <div className="rounded-md bg-slate-50 p-3"><div className="metric-label">Inference</div><div className="metric-value">{uploadedAnalysis.inference_ms.toLocaleString()} ms · {uploadedAnalysis.frames_processed} {uploadedAnalysis.media_type === 'video' ? 'frames' : 'image'}</div></div>
+                    </div>
+                    <p className="mt-3 text-xs text-slate-500">Model: {uploadedAnalysis.model_id} · {uploadedAnalysis.method}</p>
+                    <p className="mt-3 text-sm text-amber-800">{uploadedAnalysis.limitations}</p>
+                  </>
+                ) : (
+                  <p className="flex min-h-40 items-center justify-center text-center text-sm text-slate-500">
+                    No inference result yet. If model dependencies or weights are missing, the API reports an error instead of returning a placeholder score.
+                  </p>
+                )}
               </div>
             </div>
+            <p className="mt-4 text-xs text-slate-500">Image classification is trained for face imagery. Video scores average up to eight sampled frames; temporal motion and audio are not analyzed. Uploaded media is not retained in detection history.</p>
           </section>
 
           <section className="panel mb-6 p-4 md:p-5">
             <div className="mb-5 flex items-center justify-between">
               <div>
-                <h2 className="text-xl font-semibold text-slate-900">Cross-Platform Rumour Tracking</h2>
-                <p className="mt-1 text-sm text-slate-500">Similar claims are grouped into one traceable propagation cluster.</p>
+                <h2 className="text-xl font-semibold text-slate-900">Detection history</h2>
+                <p className="mt-1 text-sm text-slate-500">Persisted model results; uploaded media itself is not stored.</p>
               </div>
-              <span className="text-xs uppercase tracking-[0.16em] text-blue-600">Cluster #104</span>
+              <button type="button" onClick={() => void detectionHistoryQuery.refetch()} className="button-secondary">Refresh history</button>
             </div>
-            <div className="grid gap-5 lg:grid-cols-[1fr_1.2fr]">
-              <div className="rounded-lg border border-slate-200 bg-slate-50 p-4">
-                <div className="text-sm font-semibold text-slate-900">“The national grid will be offline for 72 hours”</div>
-                <div className="mt-4 grid grid-cols-2 gap-3 text-sm">
-                  <div><div className="metric-label">First detected</div><div className="metric-value">08:14 UTC</div></div>
-                  <div><div className="metric-label">Latest activity</div><div className="metric-value">10:41 UTC</div></div>
-                  <div><div className="metric-label">Spread velocity</div><div className="metric-value text-rose-600">4.8x / hour</div></div>
-                  <div><div className="metric-label">Engagement</div><div className="metric-value">38.4K</div></div>
-                </div>
-                <div className="mt-4"><div className="metric-label">Risk score</div><div className="mt-1 flex items-center gap-3"><div className="h-2 flex-1 rounded-full bg-slate-200"><div className="h-2 rounded-full bg-rose-500" style={{ width: '86%' }} /></div><strong className="text-rose-600">86/100</strong></div></div>
+            {detectionHistoryQuery.isError && <p role="alert" className="text-sm text-rose-700">Could not load detection history from the API.</p>}
+            {!detectionHistoryQuery.data?.length ? (
+              <p className="rounded-lg border border-slate-200 bg-slate-50 p-4 text-sm text-slate-600">No completed model detections are stored yet.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="min-w-full text-left text-sm">
+                  <thead className="text-xs uppercase tracking-wide text-slate-500"><tr><th className="p-2">File</th><th className="p-2">Type</th><th className="p-2">Model label</th><th className="p-2">Score</th><th className="p-2">Inference</th><th className="p-2">Time</th></tr></thead>
+                  <tbody>{detectionHistoryQuery.data.map((item) => (
+                    <tr key={item.id} className="border-t border-slate-100 text-slate-700">
+                      <td className="p-2">{item.filename}</td><td className="p-2">{item.media_type}</td><td className="p-2">{item.classification}</td>
+                      <td className="p-2">{item.deepfake_score.toFixed(2)}%</td><td className="p-2">{item.inference_ms.toLocaleString()} ms</td>
+                      <td className="p-2">{new Date(item.created_at).toLocaleString()}</td>
+                    </tr>
+                  ))}</tbody>
+                </table>
               </div>
-              <div className="flex flex-wrap items-center justify-center gap-2 rounded-lg border border-slate-200 bg-white p-6 text-sm font-semibold text-slate-700">
-                {['Reddit', 'YouTube', 'X', 'News'].map((platform, index) => <div key={platform} className="flex items-center gap-2"><span className={`flex h-12 w-12 items-center justify-center rounded-full border-2 ${index === 3 ? 'border-rose-400 bg-rose-50 text-rose-700' : 'border-blue-200 bg-blue-50 text-blue-700'}`}>{platform}</span>{index < 3 && <span className="text-blue-500">→</span>}</div>)}
-              </div>
-            </div>
+            )}
           </section>
-
-          <section className="mb-6 grid gap-6 xl:grid-cols-[0.95fr_1.05fr]">
-            <div className="panel p-4 md:p-5">
-              <div className="mb-5 flex items-center justify-between">
-                <div>
-                  <h2 className="text-xl font-semibold text-white">AI Media Risk Analysis</h2>
-                  <p className="mt-1 text-sm text-slate-400">Multimodal integrity signals for analyzed uploads.</p>
-                </div>
-                <span className="rounded-full border border-rose-400/30 bg-rose-500/10 px-3 py-1 text-xs uppercase tracking-[0.16em] text-rose-300">{analysis.mediaType}</span>
-              </div>
-              <div className="rounded-xl border border-slate-700 bg-slate-900/70 p-4">
-                <div className="flex flex-col gap-4 sm:flex-row sm:items-center">
-                  <RiskGauge score={analysis.risk} label="Media risk" />
-                  <div>
-                    <div className="text-sm text-slate-400">{analysis.asset}</div>
-                    <h3 className="mt-1 text-lg font-semibold text-rose-300">{analysis.verdict}</h3>
-                    <div className="mt-3 h-2 w-full min-w-52 overflow-hidden rounded-full bg-slate-800">
-                      <div className="h-full rounded-full bg-gradient-to-r from-emerald-400 via-amber-400 to-rose-400" style={{ width: `${analysis.risk}%` }} />
-                    </div>
-                  </div>
-                </div>
-                <div className="mt-5 grid gap-3 sm:grid-cols-2">
-                  {[
-                    ['Deepfake probability', `${analysis.deepfake}%`],
-                    ['Manipulation probability', `${analysis.manipulation}%`],
-                    ['Authenticity score', `${analysis.authenticity}%`],
-                    ['Metadata anomalies', analysis.metadata],
-                    ['Source reliability', analysis.source],
-                    ['Suspicious frames', `${analysis.suspiciousFrames}%`],
-                    ['Face manipulation', `${analysis.faceManipulation}%`],
-                    ['A/V sync risk', `${analysis.syncRisk}%`],
-                  ].map(([label, value]) => (
-                    <div key={label} className="rounded-lg border border-slate-800 bg-slate-950/60 px-3 py-2">
-                      <div className="text-xs text-slate-500">{label}</div>
-                      <div className={`mt-1 text-sm font-medium ${label.includes('probability') || label.includes('risk') || label.includes('frames') || label.includes('manipulation') ? riskTone(Number.parseInt(value, 10)) : 'text-slate-100'}`}>{value}</div>
-                    </div>
-                  ))}
-                </div>
-                <div className="mt-4 space-y-2 border-t border-slate-800 pt-4 text-xs text-slate-400">
-                  <div><span className="text-slate-200">Visual:</span> {analysis.visual}</div>
-                  <div><span className="text-slate-200">Audio:</span> {analysis.audio}</div>
-                </div>
-              </div>
-            </div>
-
-            <div className="panel p-4 md:p-5">
-              <div className="mb-4 flex items-center justify-between">
-                <div>
-                  <h2 className="text-lg font-semibold text-white">Rumour propagation</h2>
-                  <p className="mt-1 text-sm text-slate-400">Spread velocity and platform matching over the last 5 hours.</p>
-                </div>
-                <span className="text-xs uppercase tracking-[0.16em] text-cyan-300">Cross-platform</span>
-              </div>
-              <div className="h-64">
-                <ResponsiveContainer width="100%" height="100%">
-                  <LineChart data={spreadTimeline}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#334155" />
-                    <XAxis dataKey="time" stroke="#94a3b8" />
-                    <YAxis stroke="#94a3b8" />
-                    <Tooltip contentStyle={{ backgroundColor: '#020817', border: '1px solid #334155', borderRadius: '0.75rem' }} />
-                    <Line type="monotone" dataKey="mentions" stroke="#22d3ee" strokeWidth={3} dot={{ r: 3 }} />
-                    <Line type="monotone" dataKey="platforms" stroke="#a78bfa" strokeWidth={2} dot={{ r: 3 }} />
-                  </LineChart>
-                </ResponsiveContainer>
-              </div>
-              <div className="mt-3 flex flex-wrap gap-4 text-xs text-slate-400">
-                <span><span className="mr-2 inline-block h-2 w-2 rounded-full bg-cyan-400" />Mentions</span>
-                <span><span className="mr-2 inline-block h-2 w-2 rounded-full bg-violet-400" />Platforms matching</span>
-              </div>
-              <div className="mt-6 h-48">
-                <ResponsiveContainer width="100%" height="100%">
-                  <BarChart data={platformRisk}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#334155" />
-                    <XAxis dataKey="platform" stroke="#94a3b8" />
-                    <YAxis stroke="#94a3b8" />
-                    <Tooltip contentStyle={{ backgroundColor: '#020817', border: '1px solid #334155', borderRadius: '0.75rem' }} />
-                    <Bar dataKey="claims" fill="#fb7185" radius={[5, 5, 0, 0]} />
-                    <Bar dataKey="confirmed" fill="#34d399" radius={[5, 5, 0, 0]} />
-                  </BarChart>
-                </ResponsiveContainer>
-              </div>
-            </div>
-          </section>
-
+          </div>
         </div>
         </div>
         </main>

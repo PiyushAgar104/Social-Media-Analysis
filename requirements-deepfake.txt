@@ -1,0 +1,5 @@
+-r requirements.txt
+torch>=2.6,<3
+transformers>=4.49,<6
+Pillow>=10,<13
+opencv-python-headless>=4.10,<5
