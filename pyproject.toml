@@ -1,0 +1,8 @@
+[tool.vercel]
+entrypoint = "backend.main:app"
+
+[tool.vercel.scripts]
+build = "npm ci && npm run build"
+
+[tool.vercel.fastapi.static]
+cdn = true
