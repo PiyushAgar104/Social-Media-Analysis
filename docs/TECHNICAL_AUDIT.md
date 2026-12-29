@@ -2,9 +2,9 @@
 
 ## Scope and repository state
 
-The existing React/Vite application, FastAPI backend, SQLAlchemy persistence, deployment configuration, tests, and recent Git history were inspected before this implementation stage. The work began from PR #2's supplied history and now includes the previously pushed commit `3313e7bcb4263ee753f492d7610c0c7b2f62497c`; the remaining changes described here are uncommitted in this worktree for PR #2.
+The existing React/Vite application, FastAPI backend, SQLAlchemy persistence, deployment configuration, tests, and recent Git history were inspected before this implementation stage. This work continues PR #2's existing history and updates its existing feature branch; PR #1 remains a separate open request with overlapping ingestion history.
 
-- PR #2 remains open at the pushed head `3313e7bcb4263ee753f492d7610c0c7b2f62497c` on `trendtrace-complete-ai-upgrade`; this worktree uses a local session branch name based on that commit.
+- PR #2 remains open on `trendtrace-complete-ai-upgrade`; this worktree uses a local session branch name based on its source branch.
 - PR #1 remains open at `d24d3e24f0653cb1eb01f62d9ef5f458f1b83ec0`. PR #2 already contains PR #1's ingestion commit, so updating PR #2 avoids a duplicate implementation.
 - No merge or production deployment was performed. The prior Vercel deployment returned 404 for the API, and its repository check required team authorization; production behavior remains unverified.
 - The repository is a single frontend/backend project, not a new project: `src/` is the existing React application; `backend/` contains the API, ingestion, persistence, and optional media inference.
