@@ -1,6 +1,6 @@
 # TrendTrace AI
 
-TrendTrace collects publicly available search results and content from accounts you are authorized to access, stores normalized records, and presents source-by-source sync status. Live mode contains provider responses only; it does not fill missing connections with preview posts. Demo mode is separately labeled and contains synthetic examples.
+TrendTrace collects publicly available search results and content from accounts you are authorized to access, stores normalized records, and presents source-by-source sync status. The dashboard displays provider responses only; it does not insert synthetic posts or preview analytics.
 
 ## Local development
 
@@ -21,9 +21,51 @@ Requirements: Node.js 20+ and Python 3.11+.
    npm run dev
    ```
 
-4. Open `http://localhost:5173`, select **LIVE MODE**, and inspect the source status cards. Sync starts on the first live dashboard request and repeats when due.
+4. Open `http://localhost:5173` and inspect the source status cards. Sync starts on the first dashboard request and repeats when due.
 
 Run backend tests with `python -m unittest discover -s tests -v`; check the frontend with `npm run build` and `npm run lint`.
+
+## Architecture
+
+```mermaid
+flowchart LR
+  P[Public APIs and RSS] --> C[Provider collectors]
+  C --> N[Normalize and deduplicate]
+  N --> D[(SQLite or PostgreSQL)]
+  D --> A[FastAPI analytics and status API]
+  A --> U[React dashboard polling every 30 seconds]
+  F[Image or video upload] --> M[Optional local ViT inference]
+  M --> D
+  Q[Claim text] --> G[GDELT related-coverage search]
+  G --> U
+```
+
+Provider polling is request-driven, not a continuous stream. A provider failure does not invalidate other provider results. Deepfake inference is optional and executed by the backend; model output is stored as metadata only. Claim search retrieves related coverage and does not make a truth judgment.
+
+## Repository layout
+
+| Path | Purpose |
+|---|---|
+| `backend/main.py` | FastAPI routes, dashboard aggregation, claim search, deepfake API |
+| `backend/ingestion.py` | Provider-specific collectors, normalization, deduplication, source status |
+| `backend/database.py` | SQLAlchemy models, database engine, schema initialization |
+| `backend/config.py` | Environment-based settings |
+| `backend/deepfake.py` | Optional model loading, media decoding, inference |
+| `src/` | React, TypeScript, styling, and dashboard |
+| `tests/` | Collector, API, validation, and persistence tests |
+| `requirements.txt` | Core backend dependencies |
+| `requirements-deepfake.txt` | Optional local inference dependencies |
+
+### Optional image/video deepfake inference
+
+The standard backend requirements do not install the large machine-learning runtime. To enable the optional local model, install its dependencies and preload the pinned weights:
+
+```powershell
+python -m pip install -r requirements-deepfake.txt
+python -m backend.deepfake
+```
+
+The configured model is [`prithivMLmods/Deep-Fake-Detector-v2-Model`](https://huggingface.co/prithivMLmods/Deep-Fake-Detector-v2-Model), published under Apache-2.0. The first preload downloads the pinned model revision from Hugging Face and requires network access and several hundred megabytes of disk space. The API loads the model lazily if it has not been preloaded. Uploads are processed by the backend and the database stores result metadata, not uploaded media. The image model returns an uncalibrated classifier score, not proof of manipulation. For video it averages scores from up to `DEEPFAKE_VIDEO_MAX_FRAMES` sampled frames; it does not analyze temporal consistency or audio. Webcam sampling uses the browser camera API and needs localhost or an HTTPS origin. On deployments that do not install the optional dependencies and model, inference reports unavailable rather than a fabricated result.
 
 ## Live data, cadence, and persistence
 
@@ -50,6 +92,8 @@ Interaction counts are displayed only when the provider returned them. An X veri
 
 The dashboard/API does not implement end-user authentication. Before connecting any source that could return non-public account content, protect the Vercel deployment with Vercel Deployment Protection or put the API behind an authenticated gateway. Do not expose authorized-account data through a public deployment.
 
+Claim verification is not configured. The claim panel can search GDELT for related public news coverage, but it does not extract claims or classify results as supporting or contradicting evidence. Do not treat related coverage as a truth verdict.
+
 ## Vercel deployment
 
 The deployed frontend previously returned `404` for `/api/health`: it was published as a Vite-only site while the FastAPI backend was not part of the deployment. This repository now configures Vercel to build the Vite assets and export `backend.main:app` as the FastAPI application, serving API routes and frontend assets together.
@@ -59,5 +103,18 @@ The deployed frontend previously returned `404` for `/api/health`: it was publis
 3. Redeploy the production branch. Confirm `https://social-media-analysis-ai.vercel.app/api/health` returns JSON with `"status":"ok"`, then open `/api/sources` and check each source's status and last sync. Verify live records through `/api/dashboard?mode=live`.
 4. If the frontend and API are deployed on different origins, set the frontend build variable `VITE_API_BASE_URL` to the backend origin and set `CORS_ORIGINS` on the API to the exact frontend origin. For the single-origin Vercel setup, leave `VITE_API_BASE_URL` blank.
 5. To trigger scheduled refreshes independent of dashboard visitors, call the authenticated `POST /api/sync` endpoint from a trusted scheduler and configure `SYNC_SECRET`. The app's normal dashboard polling still syncs due sources automatically.
+6. Deepfake inference is optional and is not included in the default deployment dependencies. A serverless deployment may not have enough storage, memory, or execution time for the several-hundred-megabyte model. Use a protected backend with the optional dependencies installed for inference; do not assume the deployed endpoint can load the model until it has been tested there.
 
 Vercel function duration and database connection limits depend on the Vercel plan and database provider. Provider credentials and API approval are not present in the repository, so those sources cannot be reported as connected until configured and successfully synced.
+
+## API endpoints
+
+| Method and path | Purpose |
+|---|---|
+| `GET /api/health` | Health and application version |
+| `GET /api/sources` | Current configured source status |
+| `GET /api/dashboard` | Live persisted records and calculated dashboard values; triggers due source sync |
+| `POST /api/sync` | Manually sync providers; requires `X-Sync-Secret` |
+| `GET /api/claims/search?claim=...` | Search related GDELT coverage; no truth classification |
+| `POST /api/deepfake/analyze` | Multipart image/video model inference |
+| `GET /api/deepfake/history?limit=20` | Stored model result metadata |

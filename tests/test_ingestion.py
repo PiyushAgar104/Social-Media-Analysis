@@ -2,13 +2,23 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+from fastapi import HTTPException
 from sqlalchemy import create_engine, func, select
 from sqlalchemy.orm import Session
 from sqlalchemy.pool import StaticPool
 
 from backend.database import Base, FeedItemModel, SourceStatusModel
-from backend.ingestion import Provider, SourceError, _base_item, fetch_reddit, fetch_youtube, parse_rss, sync_sources
-from backend.main import _live_dashboard, _sentiment
+from backend.ingestion import (
+    Provider,
+    SourceError,
+    _base_item,
+    fetch_reddit,
+    fetch_youtube,
+    parse_rss,
+    search_gdelt_evidence,
+    sync_sources,
+)
+from backend.main import _live_dashboard, _sentiment, search_claim_evidence
 
 
 class IngestionTests(unittest.TestCase):
@@ -175,6 +185,45 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(_sentiment("A useful improvement"), "positive")
         self.assertEqual(_sentiment("A dangerous threat"), "negative")
         self.assertEqual(_sentiment("The report was published today"), "neutral")
+
+    @patch("backend.ingestion._request_json")
+    def test_gdelt_claim_search_returns_deduplicated_publisher_links(self, request_json):
+        request_json.return_value = {
+            "articles": [
+                {"title": "Report title", "url": "https://publisher.example/report", "domain": "publisher.example"},
+                {"title": "Duplicate", "url": "https://publisher.example/report", "domain": "publisher.example"},
+                {"title": "Unsafe link", "url": "javascript:alert(1)", "domain": "untrusted"},
+            ],
+        }
+
+        [evidence] = search_gdelt_evidence("  A test   claim  ")
+
+        self.assertEqual(evidence["title"], "Report title")
+        self.assertEqual(evidence["source"], "publisher.example")
+        params = request_json.call_args.args[1]
+        self.assertEqual(params["query"], "A test claim")
+        self.assertEqual(params["mode"], "ArtList")
+
+    @patch("backend.main.search_gdelt_evidence")
+    def test_claim_search_disclaims_truth_verification(self, search):
+        search.return_value = [{"title": "Report", "url": "https://publisher.example", "source": "publisher.example", "published_at": None}]
+
+        result = search_claim_evidence("A sufficiently long claim")
+
+        self.assertEqual(len(result["evidence"]), 1)
+        self.assertIn("not classified as supporting or contradicting", result["disclaimer"])
+
+    def test_claim_search_rejects_whitespace_only_input(self):
+        with self.assertRaises(HTTPException) as raised:
+            search_claim_evidence("          ")
+        self.assertEqual(raised.exception.status_code, 422)
+
+    @patch("backend.main.search_gdelt_evidence", side_effect=SourceError("GDELT is unavailable."))
+    def test_claim_search_returns_upstream_failure_without_fake_evidence(self, search):
+        with self.assertRaises(HTTPException) as raised:
+            search_claim_evidence("A sufficiently long claim")
+        self.assertEqual(raised.exception.status_code, 502)
+        search.assert_called_once()
 
     def test_live_dashboard_never_falls_back_to_preview_content(self):
         engine = create_engine(

@@ -5,18 +5,35 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 import hmac
+import logging
 import re
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import desc, func, select
+from starlette.concurrency import run_in_threadpool
 
 from .config import settings
-from .database import FeedItemModel, SessionLocal, SourceStatusModel, init_db, make_demo_seed
-from .ingestion import get_providers, serialize_feed_item, serialize_source_status, sync_sources
+from .database import (
+    DeepfakeDetectionModel,
+    FeedItemModel,
+    SessionLocal,
+    SourceStatusModel,
+    init_db,
+)
+from .deepfake import DeepfakeUnavailable, InvalidMedia, analyze_media
+from .ingestion import (
+    SourceError,
+    get_providers,
+    search_gdelt_evidence,
+    serialize_feed_item,
+    serialize_source_status,
+    sync_sources,
+)
 
 app = FastAPI(title="TrendTrace AI", version="2.0.0")
+logger = logging.getLogger(__name__)
 
 app.add_middleware(
     CORSMiddleware,
@@ -136,18 +153,6 @@ def _live_dashboard(db: Any) -> dict[str, Any]:
     }
 
 
-def _demo_dashboard(db: Any) -> dict[str, Any]:
-    payload = make_demo_seed()
-    payload.update({
-        "mode": "demo",
-        "banner": "DEMO MODE — SIMULATED DATA",
-        "status_message": "This view uses synthetic preview data and is not live social content.",
-        "last_updated": None,
-        "sources": get_source_status(db),
-    })
-    return payload
-
-
 def get_source_status(db: Any) -> list[dict[str, Any]]:
     configured = {
         "Reddit": bool(settings.REDDIT_CLIENT_ID and settings.REDDIT_CLIENT_SECRET),
@@ -202,12 +207,10 @@ def sources() -> dict[str, Any]:
 
 
 @app.get("/api/dashboard")
-def dashboard(mode: str = "demo") -> dict[str, Any]:
+def dashboard() -> dict[str, Any]:
     with SessionLocal() as db:
-        if mode.lower() == "live":
-            sync_sources(db)
-            return _live_dashboard(db)
-        return _demo_dashboard(db)
+        sync_sources(db)
+        return _live_dashboard(db)
 
 
 @app.post("/api/sync")
@@ -221,6 +224,86 @@ def sync(
     with SessionLocal() as db:
         sync_sources(db, force=True)
         return {"sources": get_source_status(db)}
+
+
+@app.get("/api/claims/search")
+def search_claim_evidence(claim: str = Query(min_length=8, max_length=500)) -> dict[str, Any]:
+    normalized_claim = claim.strip()
+    if len(normalized_claim) < 8:
+        raise HTTPException(status_code=422, detail="Enter a claim with at least 8 non-whitespace characters.")
+    try:
+        evidence = search_gdelt_evidence(normalized_claim)
+    except SourceError as error:
+        raise HTTPException(status_code=502, detail=str(error)) from error
+    return {
+        "claim": normalized_claim,
+        "evidence": evidence,
+        "disclaimer": "Related news coverage only; sources are not classified as supporting or contradicting the claim.",
+    }
+
+
+@app.post("/api/deepfake/analyze")
+async def analyze_upload(file: UploadFile = File(...)) -> dict[str, Any]:
+    content = await file.read(max(1, settings.DEEPFAKE_MAX_UPLOAD_MB) * 1024 * 1024 + 1)
+    try:
+        result = await run_in_threadpool(
+            analyze_media,
+            file.filename or "upload",
+            file.content_type or "",
+            content,
+        )
+    except InvalidMedia as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
+    except DeepfakeUnavailable as error:
+        raise HTTPException(status_code=503, detail=str(error)) from error
+    except Exception:
+        logger.exception("Deepfake inference failed")
+        raise HTTPException(status_code=500, detail="Deepfake inference failed; check backend logs.") from None
+
+    with SessionLocal() as db:
+        detection = DeepfakeDetectionModel(
+            filename=result["filename"],
+            media_type=result["media_type"],
+            classification=result["classification"],
+            deepfake_score=result["deepfake_score"],
+            confidence=result["confidence"],
+            frames_processed=result["frames_processed"],
+            inference_ms=result["inference_ms"],
+            model_id=result["model_id"],
+        )
+        db.add(detection)
+        db.commit()
+        db.refresh(detection)
+        result["detection_id"] = detection.id
+        result["created_at"] = detection.created_at.isoformat() + "Z"
+    return result
+
+
+@app.get("/api/deepfake/history")
+def deepfake_history(limit: int = Query(default=20, ge=1, le=100)) -> dict[str, Any]:
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(DeepfakeDetectionModel)
+            .order_by(desc(DeepfakeDetectionModel.created_at), desc(DeepfakeDetectionModel.id))
+            .limit(limit)
+        ).all()
+        return {
+            "detections": [
+                {
+                    "id": row.id,
+                    "filename": row.filename,
+                    "media_type": row.media_type,
+                    "classification": row.classification,
+                    "deepfake_score": row.deepfake_score,
+                    "confidence": row.confidence,
+                    "frames_processed": row.frames_processed,
+                    "inference_ms": row.inference_ms,
+                    "model_id": row.model_id,
+                    "created_at": row.created_at.isoformat() + "Z",
+                }
+                for row in rows
+            ],
+        }
 
 
 frontend_dir = Path(__file__).resolve().parent.parent / "dist"

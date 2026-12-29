@@ -209,6 +209,41 @@ def fetch_gdelt() -> list[dict[str, Any]]:
     return items
 
 
+def search_gdelt_evidence(claim: str, limit: int = 8) -> list[dict[str, Any]]:
+    root = settings.GDELT_API_URL.rstrip("/")
+    endpoint = root if root.endswith("/doc/doc") else f"{root}/doc/doc"
+    result = _request_json(endpoint, {
+        "query": " ".join(claim.split()),
+        "mode": "ArtList",
+        "format": "json",
+        "sort": "DateDesc",
+        "maxrecords": max(1, min(limit, 20)),
+    })
+    articles = result.get("articles", [])
+    if not isinstance(articles, list):
+        raise SourceError("GDELT returned an unexpected article list.")
+    evidence = []
+    seen_urls: set[str] = set()
+    for article in articles:
+        if not isinstance(article, dict):
+            continue
+        title = str(article.get("title") or "").strip()
+        url = str(article.get("url") or "").strip()
+        if not title or not url.startswith(("https://", "http://")) or url in seen_urls:
+            continue
+        seen_urls.add(url)
+        published = _iso_timestamp(article.get("seendate"))
+        evidence.append({
+            "title": title,
+            "url": url,
+            "source": str(article.get("domain") or "").strip() or None,
+            "published_at": published.isoformat() + "Z" if published else None,
+        })
+        if len(evidence) >= limit:
+            break
+    return evidence
+
+
 def fetch_reddit() -> list[dict[str, Any]]:
     credentials = f"{settings.REDDIT_CLIENT_ID}:{settings.REDDIT_CLIENT_SECRET}".encode()
     basic = base64.b64encode(credentials).decode("ascii")

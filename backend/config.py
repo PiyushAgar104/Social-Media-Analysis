@@ -21,6 +21,11 @@ class Settings(BaseSettings):
     LINKEDIN_ACCESS_TOKEN: str = ""
     LINKEDIN_AUTHOR_URN: str = ""
     LINKEDIN_API_VERSION: str = "202601"
+    DEEPFAKE_MODEL_ID: str = "prithivMLmods/Deep-Fake-Detector-v2-Model"
+    DEEPFAKE_MODEL_REVISION: str = "3a99ae26f52c7ac7c3a53103b6cf3a8b617f7093"
+    DEEPFAKE_CACHE_DIR: str = ""
+    DEEPFAKE_MAX_UPLOAD_MB: int = 50
+    DEEPFAKE_VIDEO_MAX_FRAMES: int = 8
 
     model_config = SettingsConfigDict(
         env_file=".env",
