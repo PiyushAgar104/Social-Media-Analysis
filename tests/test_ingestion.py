@@ -1,19 +1,32 @@
 import unittest
 from datetime import datetime, timedelta, timezone
-from unittest.mock import patch
+from urllib.error import HTTPError
+from unittest.mock import MagicMock, patch
 
 from fastapi import HTTPException
 from sqlalchemy import create_engine, func, select
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from backend.database import Base, FeedItemModel, SourceStatusModel
+from backend.database import (
+    Base,
+    FeedItemModel,
+    SourceStatusModel,
+    SyncHistoryModel,
+    TrackedKeywordModel,
+    TrendSnapshotModel,
+)
 from backend.ingestion import (
     Provider,
     SourceError,
     _base_item,
+    fetch_bluesky,
+    fetch_mastodon,
+    fetch_google_trends_rss,
     fetch_reddit,
     fetch_youtube,
+    get_search_query,
+    _request_bytes,
     parse_rss,
     search_gdelt_evidence,
     sync_sources,
@@ -65,25 +78,158 @@ class IngestionTests(unittest.TestCase):
 
     @patch("backend.ingestion._request_json")
     def test_youtube_items_use_returned_ids_and_do_not_invent_metrics(self, request_json):
-        request_json.return_value = {
-            "items": [{
-                "id": {"videoId": "video-1"},
-                "snippet": {
-                    "title": "Actual video title",
-                    "description": "Description from YouTube",
-                    "channelTitle": "Actual channel",
-                    "publishedAt": "2026-12-29T10:00:00Z",
-                },
-            }],
-        }
+        request_json.side_effect = [
+            {
+                "items": [{
+                    "id": {"videoId": "video-1"},
+                    "snippet": {
+                        "title": "Actual video title",
+                        "description": "Description from YouTube",
+                        "channelTitle": "Actual channel",
+                        "publishedAt": "2026-12-29T10:00:00Z",
+                    },
+                }],
+            },
+            {"items": [{"id": "video-1", "statistics": {}}]},
+        ]
 
-        [record] = fetch_youtube()
+        with patch("backend.ingestion.get_search_query", return_value="climate"):
+            [record] = fetch_youtube()
 
         self.assertEqual(record["external_id"], "video-1")
         self.assertEqual(record["url"], "https://www.youtube.com/watch?v=video-1")
         self.assertEqual(record["author"], "Actual channel")
         self.assertIsNone(record["likes"])
-        request_json.assert_called_once()
+        self.assertEqual(request_json.call_count, 2)
+
+    @patch("backend.ingestion._request_json")
+    def test_youtube_uses_only_statistics_returned_by_video_details(self, request_json):
+        request_json.side_effect = [
+            {"items": [{
+                "id": {"videoId": "video-2"},
+                "snippet": {"title": "Title", "description": "Text"},
+            }]},
+            {"items": [{
+                "id": "video-2",
+                "statistics": {"viewCount": "120", "likeCount": "9", "commentCount": "3"},
+            }]},
+        ]
+
+        with patch("backend.ingestion.get_search_query", return_value="climate"):
+            [record] = fetch_youtube()
+
+        self.assertEqual((record["views"], record["likes"], record["comments"]), (120, 9, 3))
+
+    @patch("backend.ingestion._request_json")
+    def test_bluesky_search_follows_cursor_and_normalizes_public_metrics(self, request_json):
+        request_json.side_effect = [
+            {
+                "posts": [{
+                    "uri": "at://did:plc:abc/app.bsky.feed.post/key-1",
+                    "record": {"text": "Climate report", "createdAt": "2026-12-29T10:00:00Z", "langs": ["en"]},
+                    "author": {"did": "did:plc:abc", "handle": "reader.example", "displayName": "Reader"},
+                    "likeCount": 4,
+                    "replyCount": 2,
+                    "repostCount": 1,
+                }],
+                "cursor": "page-two",
+            },
+            {
+                "posts": [{
+                    "uri": "at://did:plc:def/app.bsky.feed.post/key-2",
+                    "record": {"text": "Another post"},
+                    "author": {"handle": "writer.example"},
+                }],
+            },
+        ]
+
+        with patch("backend.ingestion.get_search_query", return_value="climate"):
+            records = fetch_bluesky()
+
+        self.assertEqual(len(records), 2)
+        self.assertEqual(records[0]["url"], "https://bsky.app/profile/reader.example/post/key-1")
+        self.assertEqual(records[0]["likes"], 4)
+        self.assertEqual(records[0]["shares"], 1)
+        self.assertIsNone(records[1]["likes"])
+        self.assertEqual(request_json.call_count, 2)
+        self.assertEqual(request_json.call_args_list[1].args[1]["cursor"], "page-two")
+
+    @patch("backend.ingestion._request_json")
+    def test_mastodon_status_search_cleans_html_and_preserves_returned_metrics(self, request_json):
+        request_json.return_value = {"statuses": [{
+            "id": "status-1",
+            "content": "<p>Public <strong>climate</strong> update</p>",
+            "created_at": "2026-12-29T10:00:00Z",
+            "url": "https://mastodon.example/@author/1",
+            "language": "en",
+            "favourites_count": 8,
+            "replies_count": 3,
+            "reblogs_count": 2,
+            "visibility": "public",
+            "account": {"acct": "author"},
+        }]}
+        with patch("backend.ingestion.settings.MASTODON_INSTANCE_URL", "https://mastodon.example"), patch(
+            "backend.ingestion.settings.MASTODON_ACCESS_TOKEN", "test-token"
+        ), patch("backend.ingestion.settings.SOCIAL_SEARCH_QUERY", "climate"), patch(
+            "backend.ingestion.get_search_query", return_value="climate"
+        ):
+            [record] = fetch_mastodon()
+
+        self.assertEqual(record["text"], "Public climate update")
+        self.assertEqual(record["author"], "@author")
+        self.assertEqual((record["likes"], record["comments"], record["shares"]), (8, 3, 2))
+        self.assertEqual(request_json.call_args.args[1]["type"], "statuses")
+
+    def test_mastodon_requires_search_access_or_public_hashtag_query(self):
+        with patch("backend.ingestion.settings.MASTODON_INSTANCE_URL", "https://mastodon.example"), patch(
+            "backend.ingestion.settings.MASTODON_ACCESS_TOKEN", ""
+        ), patch("backend.ingestion.settings.SOCIAL_SEARCH_QUERY", "climate change"), patch(
+            "backend.ingestion.get_search_query", return_value="climate change"
+        ):
+            with self.assertRaises(SourceError) as raised:
+                fetch_mastodon()
+
+        self.assertEqual(raised.exception.status, "Permission Required")
+
+    @patch("backend.ingestion._request_bytes")
+    def test_google_trends_feed_is_parsed_as_rss_without_invented_metrics(self, request_bytes):
+        request_bytes.return_value = b"""<rss><channel><item>
+          <title>Current search topic</title><link>https://trends.example/topic</link>
+          <guid>topic-1</guid><pubDate>Tue, 29 Dec 2026 10:00:00 GMT</pubDate>
+        </item></channel></rss>"""
+        with patch("backend.ingestion.settings.GOOGLE_TRENDS_RSS_URL", "https://trends.example/rss"):
+            [record] = fetch_google_trends_rss()
+        self.assertEqual(record["source"], "Google Trends RSS")
+        self.assertEqual(record["title"], "Current search topic")
+        self.assertIsNone(record["views"])
+
+    @patch("backend.ingestion.time.sleep")
+    @patch("backend.ingestion.urlopen")
+    def test_request_retries_rate_limit_with_bounded_retry_after(self, urlopen, sleep):
+        rate_limit = HTTPError(
+            "https://source.example",
+            429,
+            "rate limited",
+            {"Retry-After": "1"},
+            None,
+        )
+        response = MagicMock()
+        response.__enter__.return_value.read.return_value = b"payload"
+        urlopen.side_effect = [rate_limit, response]
+
+        payload = _request_bytes("https://source.example")
+
+        self.assertEqual(payload, b"payload")
+        sleep.assert_called_once_with(1.0)
+
+    @patch("backend.ingestion.urlopen")
+    def test_forbidden_api_response_is_reported_as_permission_required(self, urlopen):
+        urlopen.side_effect = HTTPError("https://source.example", 403, "forbidden", {}, None)
+
+        with self.assertRaises(SourceError) as raised:
+            _request_bytes("https://source.example")
+
+        self.assertEqual(raised.exception.status, "Permission Required")
 
     @patch("backend.ingestion._request_json")
     def test_reddit_sends_app_credentials_in_authorization_header(self, request_json):
@@ -94,6 +240,8 @@ class IngestionTests(unittest.TestCase):
 
         with patch("backend.ingestion.settings.REDDIT_CLIENT_ID", "client-id"), patch(
             "backend.ingestion.settings.REDDIT_CLIENT_SECRET", "client-secret"
+        ), patch("backend.ingestion.settings.REDDIT_USER_AGENT", "TrendTraceAI/1.0 by u/test-user"), patch(
+            "backend.ingestion.get_search_query", return_value="climate"
         ):
             fetch_reddit()
 
@@ -101,6 +249,28 @@ class IngestionTests(unittest.TestCase):
         self.assertIn("Authorization", token_call.kwargs["headers"])
         self.assertTrue(token_call.kwargs["headers"]["Authorization"].startswith("Basic "))
         self.assertNotIn("Authorization", token_call.kwargs.get("params", {}))
+
+    def test_tracked_keywords_are_included_in_provider_search_query(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(engine)
+        factory = sessionmaker(bind=engine)
+        with factory() as db:
+            db.add_all([
+                TrackedKeywordModel(keyword="climate change"),
+                TrackedKeywordModel(keyword="energy"),
+                TrackedKeywordModel(keyword="inactive", is_active=False),
+            ])
+            db.commit()
+        with patch("backend.ingestion.SessionLocal", factory), patch(
+            "backend.ingestion.settings.SOCIAL_SEARCH_QUERY", "technology"
+        ):
+            query = get_search_query()
+        self.assertEqual(query, 'technology OR "climate change" OR energy')
+        engine.dispose()
 
     def test_sync_upserts_items_and_keeps_source_failures_isolated(self):
         engine = create_engine(
@@ -123,13 +293,14 @@ class IngestionTests(unittest.TestCase):
             "post-2",
             "A record without engagement fields",
         )
-        provider = Provider("Test", lambda: [item, without_metrics])
+        provider = Provider("Test", lambda: [item, item, without_metrics])
         db.add(SourceStatusModel(
             name="Test",
             status="Syncing",
             detail="Prior sync did not finish.",
             last_checked=datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(seconds=60),
         ))
+        db.add(TrackedKeywordModel(keyword="upstream"))
         db.commit()
 
         with patch("backend.ingestion.get_providers", return_value=[provider]):
@@ -152,6 +323,13 @@ class IngestionTests(unittest.TestCase):
         self.assertIsNone(missing_metrics.language)
         self.assertIsNone(missing_metrics.author_verified)
         self.assertEqual(db.scalar(select(SourceStatusModel.status)), "Connected")
+        history = db.scalar(select(SyncHistoryModel))
+        self.assertEqual(history.records_collected, 2)
+        snapshot = db.scalar(select(TrendSnapshotModel))
+        self.assertEqual(
+            (snapshot.keyword, snapshot.mentions, snapshot.engagement, snapshot.engagement_records),
+            ("upstream", 1, 12, 1),
+        )
         self.assertEqual(
             db.scalar(select(func.count()).select_from(SourceStatusModel)),
             1,

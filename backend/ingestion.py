@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import base64
+from html.parser import HTMLParser
 import json
 import logging
 import re
+import time
 import xml.etree.ElementTree as ET
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -11,24 +13,51 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode, urlparse
 from urllib.request import Request, urlopen
 
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy import select, update
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from .config import settings
-from .database import FeedItemModel, SourceStatusModel
+from .database import (
+    FeedItemModel,
+    SessionLocal,
+    SourceStatusModel,
+    SyncHistoryModel,
+    TrackedKeywordModel,
+    TrendSnapshotModel,
+)
 
 USER_AGENT = "TrendTraceAI/1.0 (public social intelligence feed)"
 REQUEST_TIMEOUT_SECONDS = 8
+MAX_RETRIES = 2
 logger = logging.getLogger(__name__)
 
 
 class SourceError(RuntimeError):
-    pass
+    def __init__(self, message: str, status: str = "Error") -> None:
+        super().__init__(message)
+        self.status = status
+
+
+class _HTMLText(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        if data.strip():
+            self.parts.append(data.strip())
+
+
+def _plain_text(value: Any) -> str:
+    parser = _HTMLText()
+    parser.feed(str(value or ""))
+    return re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
 
 
 @dataclass(frozen=True)
@@ -37,6 +66,7 @@ class Provider:
     fetch: Callable[[], list[dict[str, Any]]]
     missing_configuration: str | None = None
     minimum_interval_seconds: int = 0
+    missing_status: str = "Credentials Required"
 
 
 def _request_bytes(
@@ -47,18 +77,40 @@ def _request_bytes(
     request_headers = {"User-Agent": USER_AGENT}
     request_headers.update(headers or {})
     request = Request(url, data=data, headers=request_headers)
-    try:
-        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
-            payload = response.read(5 * 1024 * 1024 + 1)
-            if len(payload) > 5 * 1024 * 1024:
-                raise SourceError("Upstream response exceeded the 5 MB ingestion limit.")
-            return payload
-    except HTTPError as error:
-        raise SourceError(
-            f"Upstream returned HTTP {error.code}; check credentials, permissions, and API quota."
-        ) from None
-    except (TimeoutError, URLError, OSError):
-        raise SourceError("Could not reach the upstream service; retry after checking connectivity.") from None
+    for attempt in range(MAX_RETRIES + 1):
+        try:
+            with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+                payload = response.read(5 * 1024 * 1024 + 1)
+                if len(payload) > 5 * 1024 * 1024:
+                    raise SourceError("Upstream response exceeded the 5 MB ingestion limit.")
+                return payload
+        except HTTPError as error:
+            if error.code == 429 and attempt < MAX_RETRIES:
+                retry_after = error.headers.get("Retry-After", "") if error.headers else ""
+                try:
+                    delay = min(2.0, max(0.0, float(retry_after)))
+                except ValueError:
+                    delay = min(2.0, 0.25 * (2 ** attempt))
+                time.sleep(delay)
+                continue
+            if error.code in {401, 403}:
+                raise SourceError(
+                    f"Upstream returned HTTP {error.code}; access was denied by the endpoint or its access policy.",
+                    "Permission Required",
+                ) from None
+            if error.code == 429:
+                raise SourceError("Upstream rate limit reached; retry after the provider's reset window.", "Rate Limited") from None
+            if error.code >= 500:
+                raise SourceError(f"Upstream returned HTTP {error.code}.", "Unavailable") from None
+            raise SourceError(
+                f"Upstream returned HTTP {error.code}; check the endpoint and provider response.",
+            ) from None
+        except (TimeoutError, URLError, OSError):
+            if attempt < MAX_RETRIES:
+                time.sleep(min(2.0, 0.25 * (2 ** attempt)))
+                continue
+            raise SourceError("Could not reach the upstream service after retries.", "Unavailable") from None
+    raise SourceError("Could not reach the upstream service after retries.", "Unavailable")
 
 
 def _request_json(
@@ -131,6 +183,24 @@ def _base_item(
     }
 
 
+def get_search_query() -> str:
+    try:
+        with SessionLocal() as db:
+            tracked = db.scalars(
+                select(TrackedKeywordModel.keyword)
+                .where(TrackedKeywordModel.is_active.is_(True))
+                .order_by(TrackedKeywordModel.keyword)
+            ).all()
+    except SQLAlchemyError:
+        raise SourceError("Could not read tracked keywords; check the database connection and migrations.") from None
+    terms = [settings.SOCIAL_SEARCH_QUERY.strip()] if settings.SOCIAL_SEARCH_QUERY.strip() else []
+    terms.extend(f'"{keyword}"' if " " in keyword.strip() else keyword.strip() for keyword in tracked)
+    query = " OR ".join(dict.fromkeys(term for term in terms if term))
+    if len(query) > 1500:
+        raise SourceError("The configured query and tracked keywords exceed the 1,500-character query limit.")
+    return query
+
+
 def _rss_text(element: ET.Element, name: str) -> str:
     for child in element.iter():
         if child.tag.rsplit("}", 1)[-1] == name:
@@ -182,11 +252,22 @@ def fetch_rss() -> list[dict[str, Any]]:
     return items
 
 
+def fetch_google_trends_rss() -> list[dict[str, Any]]:
+    url = settings.GOOGLE_TRENDS_RSS_URL.strip()
+    if not url:
+        return []
+    return parse_rss(_request_bytes(url), "Google Trends RSS")
+
+
+def _unsupported_source() -> list[dict[str, Any]]:
+    raise SourceError("This source has no enabled collector in this build.", "Unavailable")
+
+
 def fetch_gdelt() -> list[dict[str, Any]]:
     root = settings.GDELT_API_URL.rstrip("/")
     endpoint = root if root.endswith("/doc/doc") else f"{root}/doc/doc"
     result = _request_json(endpoint, {
-        "query": settings.SOCIAL_SEARCH_QUERY,
+        "query": get_search_query(),
         "mode": "ArtList",
         "format": "json",
         "sort": "DateDesc",
@@ -245,6 +326,12 @@ def search_gdelt_evidence(claim: str, limit: int = 8) -> list[dict[str, Any]]:
 
 
 def fetch_reddit() -> list[dict[str, Any]]:
+    user_agent = settings.REDDIT_USER_AGENT.strip()
+    if not user_agent or "replace-with-your-reddit-username" in user_agent.lower():
+        raise SourceError(
+            "Set REDDIT_USER_AGENT to a descriptive application identity before using Reddit.",
+            "Credentials Required",
+        )
     credentials = f"{settings.REDDIT_CLIENT_ID}:{settings.REDDIT_CLIENT_SECRET}".encode()
     basic = base64.b64encode(credentials).decode("ascii")
     token = _request_json(
@@ -252,6 +339,7 @@ def fetch_reddit() -> list[dict[str, Any]]:
         headers={
             "Authorization": f"Basic {basic}",
             "Content-Type": "application/x-www-form-urlencoded",
+            "User-Agent": user_agent,
         },
         data=urlencode({"grant_type": "client_credentials"}).encode(),
     ).get("access_token")
@@ -259,8 +347,8 @@ def fetch_reddit() -> list[dict[str, Any]]:
         raise SourceError("Reddit did not issue an application access token.")
     result = _request_json(
         "https://oauth.reddit.com/search.json",
-        {"q": settings.SOCIAL_SEARCH_QUERY, "sort": "new", "limit": 50, "t": "day"},
-        {"Authorization": f"Bearer {token}"},
+        {"q": get_search_query(), "sort": "new", "limit": 50, "t": "day"},
+        {"Authorization": f"Bearer {token}", "User-Agent": user_agent},
     )
     items = []
     for post in result.get("data", {}).get("children", []):
@@ -290,15 +378,36 @@ def fetch_youtube() -> list[dict[str, Any]]:
             "type": "video",
             "order": "date",
             "maxResults": 25,
-            "q": settings.SOCIAL_SEARCH_QUERY,
+            "q": re.sub(r"\s+OR\s+", "|", get_search_query(), flags=re.IGNORECASE),
         },
     )
+    search_items = result.get("items", [])
+    video_ids = [
+        item.get("id", {}).get("videoId")
+        for item in search_items
+        if item.get("id", {}).get("videoId")
+    ]
+    statistics: dict[str, dict[str, Any]] = {}
+    if video_ids:
+        detail_result = _request_json(
+            "https://www.googleapis.com/youtube/v3/videos",
+            {
+                "key": settings.YOUTUBE_API_KEY,
+                "part": "statistics",
+                "id": ",".join(video_ids),
+            },
+        )
+        statistics = {
+            video.get("id"): video.get("statistics", {})
+            for video in detail_result.get("items", [])
+        }
     items = []
-    for video in result.get("items", []):
+    for video in search_items:
         snippet = video.get("snippet", {})
         video_id = video.get("id", {}).get("videoId")
         if not video_id:
             continue
+        metrics = statistics.get(video_id, {})
         items.append(_base_item(
             "YouTube",
             video_id,
@@ -309,6 +418,109 @@ def fetch_youtube() -> list[dict[str, Any]]:
             timestamp=snippet.get("publishedAt"),
             language=snippet.get("defaultLanguage") or snippet.get("defaultAudioLanguage"),
             content_type="video",
+            views=int(metrics["viewCount"]) if metrics.get("viewCount") is not None else None,
+            likes=int(metrics["likeCount"]) if metrics.get("likeCount") is not None else None,
+            comments=int(metrics["commentCount"]) if metrics.get("commentCount") is not None else None,
+        ))
+    return items
+
+
+def fetch_bluesky() -> list[dict[str, Any]]:
+    endpoint = f"{settings.BLUESKY_API_URL.rstrip('/')}/xrpc/app.bsky.feed.searchPosts"
+    cursor: str | None = None
+    items: list[dict[str, Any]] = []
+    for _ in range(2):
+        params: dict[str, Any] = {
+            "q": get_search_query(),
+            "limit": 100,
+        }
+        if cursor:
+            params["cursor"] = cursor
+        result = _request_json(endpoint, params)
+        posts = result.get("posts", [])
+        for post in posts:
+            record = post.get("record") or {}
+            author = post.get("author") or {}
+            uri = str(post.get("uri") or "")
+            if not uri:
+                continue
+            parts = uri.split("/")
+            rkey = parts[-1] if len(parts) >= 3 else ""
+            handle = author.get("handle")
+            items.append(_base_item(
+                "Bluesky",
+                uri,
+                record.get("text"),
+                record.get("text"),
+                author=author.get("displayName") or handle,
+                url=f"https://bsky.app/profile/{handle}/post/{rkey}" if handle and rkey else None,
+                timestamp=record.get("createdAt") or post.get("indexedAt"),
+                language=(record.get("langs") or [None])[0],
+                likes=post.get("likeCount"),
+                comments=post.get("replyCount"),
+                shares=post.get("repostCount"),
+                raw_metadata={"did": author.get("did"), "uri": uri},
+            ))
+        cursor = result.get("cursor")
+        if not cursor or not posts:
+            break
+    return items
+
+
+def fetch_mastodon() -> list[dict[str, Any]]:
+    instance = settings.MASTODON_INSTANCE_URL.strip().rstrip("/")
+    parsed = urlparse(instance)
+    if not instance:
+        raise SourceError("Set MASTODON_INSTANCE_URL to an instance you are permitted to query.", "Not Configured")
+    if parsed.scheme != "https" or not parsed.netloc or parsed.username or parsed.password:
+        raise SourceError("MASTODON_INSTANCE_URL must be an HTTPS instance URL without embedded credentials.")
+
+    headers = {}
+    if settings.MASTODON_ACCESS_TOKEN:
+        headers["Authorization"] = f"Bearer {settings.MASTODON_ACCESS_TOKEN}"
+        result = _request_json(
+            f"{instance}/api/v2/search",
+            {"q": get_search_query(), "type": "statuses", "limit": 40},
+            headers,
+        )
+        statuses = result.get("statuses", [])
+    else:
+        tags = re.findall(r"#([A-Za-z0-9_]+)", get_search_query())
+        if not tags:
+            raise SourceError(
+                "Configure MASTODON_ACCESS_TOKEN for status search, or include #hashtags in SOCIAL_SEARCH_QUERY for public hashtag timelines.",
+                "Permission Required",
+            )
+        statuses = []
+        for tag in tags[:5]:
+            payload = json.loads(_request_bytes(
+                f"{instance}/api/v1/timelines/tag/{quote(tag, safe='')}"
+                f"?{urlencode({'limit': 40})}",
+            ))
+            if isinstance(payload, list):
+                statuses.extend(payload)
+
+    items = []
+    for status in statuses:
+        if status.get("visibility") != "public":
+            continue
+        account = status.get("account", {})
+        account_name = account.get("acct") or account.get("username")
+        status_id = status.get("id")
+        text = _plain_text(status.get("content"))
+        items.append(_base_item(
+            "Mastodon",
+            status_id,
+            text[:300] or "Mastodon status",
+            text,
+            author=f"@{account_name}" if account_name else None,
+            url=status.get("url"),
+            timestamp=status.get("created_at"),
+            language=status.get("language"),
+            likes=status.get("favourites_count"),
+            comments=status.get("replies_count"),
+            shares=status.get("reblogs_count"),
+            raw_metadata={"instance": parsed.netloc, "visibility": status.get("visibility")},
         ))
     return items
 
@@ -317,7 +529,7 @@ def fetch_x() -> list[dict[str, Any]]:
     result = _request_json(
         "https://api.x.com/2/tweets/search/recent",
         {
-            "query": settings.SOCIAL_SEARCH_QUERY,
+            "query": get_search_query(),
             "max_results": 100,
             "tweet.fields": "created_at,public_metrics,lang,author_id",
             "expansions": "author_id",
@@ -428,8 +640,13 @@ def get_providers() -> list[Provider]:
         Provider(
             "Reddit",
             fetch_reddit,
-            None if settings.REDDIT_CLIENT_ID and settings.REDDIT_CLIENT_SECRET
-            else "Set REDDIT_CLIENT_ID and REDDIT_CLIENT_SECRET to connect the official Reddit API.",
+            None if (
+                settings.REDDIT_CLIENT_ID
+                and settings.REDDIT_CLIENT_SECRET
+                and settings.REDDIT_USER_AGENT.strip()
+                and "replace-with-your-reddit-username" not in settings.REDDIT_USER_AGENT.lower()
+            )
+            else "Set Reddit app credentials and a descriptive REDDIT_USER_AGENT to connect the official API.",
         ),
         Provider(
             "YouTube",
@@ -473,6 +690,43 @@ def get_providers() -> list[Provider]:
             fetch_rss,
             None if settings.NEWS_RSS_URLS.strip()
             else "Set NEWS_RSS_URLS to one or more RSS or Atom feed URLs.",
+            missing_status="Not Configured",
+        ),
+        Provider(
+            "Bluesky",
+            fetch_bluesky,
+        ),
+        Provider(
+            "Mastodon",
+            fetch_mastodon,
+            None if settings.MASTODON_INSTANCE_URL.strip()
+            else "Set MASTODON_INSTANCE_URL to a public or authorized instance.",
+            missing_status="Not Configured",
+        ),
+        Provider(
+            "Google Trends RSS",
+            fetch_google_trends_rss,
+            None if settings.GOOGLE_TRENDS_RSS_URL.strip()
+            else "Optionally set GOOGLE_TRENDS_RSS_URL; this feed is not the limited-access official Trends API.",
+            missing_status="Not Configured",
+        ),
+        Provider(
+            "Google Trends API",
+            _unsupported_source,
+            "Official API access is limited to accepted alpha testers; no API connector is enabled.",
+            missing_status="Permission Required",
+        ),
+        Provider(
+            "TikTok",
+            _unsupported_source,
+            "No general keyword-search connector is enabled; approved TikTok products have narrower access.",
+            missing_status="Unavailable",
+        ),
+        Provider(
+            "Public Web",
+            _unsupported_source,
+            "Arbitrary-page crawling is not enabled; use configured RSS/Atom feeds or GDELT.",
+            missing_status="Unavailable",
         ),
     ]
 
@@ -508,10 +762,23 @@ def _ensure_status_rows(db: Session, providers: list[Provider]) -> dict[str, Sou
     }
 
 
+def _unique_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    unique: list[dict[str, Any]] = []
+    seen_external_ids: set[str] = set()
+    for item in items:
+        external_id = str(item["external_id"])
+        if external_id in seen_external_ids:
+            continue
+        seen_external_ids.add(external_id)
+        unique.append(item)
+    return unique
+
+
 def _persist_items(db: Session, provider_name: str, items: list[dict[str, Any]]) -> int:
     changed = 0
+    collected_at = datetime.now(timezone.utc).replace(tzinfo=None)
     for item in items:
-        external_id = item["external_id"]
+        external_id = str(item["external_id"])
         existing = db.scalar(select(FeedItemModel).where(
             FeedItemModel.source == provider_name,
             FeedItemModel.external_id == external_id,
@@ -528,6 +795,7 @@ def _persist_items(db: Session, provider_name: str, items: list[dict[str, Any]])
         existing.text = item.get("text")
         existing.url = item.get("url")
         existing.timestamp = item["timestamp"]
+        existing.collected_at = collected_at
         existing.language = item.get("language")
         existing.content_type = item.get("content_type")
         existing.likes = item.get("likes")
@@ -550,7 +818,7 @@ def sync_sources(db: Session, force: bool = False) -> None:
         status = statuses[provider.name]
         interval = max(15, settings.SYNC_INTERVAL_SECONDS, provider.minimum_interval_seconds)
         if provider.missing_configuration:
-            status.status = "Not Configured"
+            status.status = provider.missing_status
             status.detail = provider.missing_configuration
             status.error_message = None
         else:
@@ -593,15 +861,15 @@ def sync_sources(db: Session, force: bool = False) -> None:
     if not due:
         return
 
-    results: dict[str, tuple[list[dict[str, Any]] | None, str | None]] = {}
+    results: dict[str, tuple[list[dict[str, Any]] | None, str | None, str]] = {}
     with ThreadPoolExecutor(max_workers=min(8, len(due))) as pool:
         futures = {pool.submit(provider.fetch): provider.name for provider in due}
         for future in as_completed(futures):
             source_name = futures[future]
             try:
-                results[source_name] = (future.result(), None)
+                results[source_name] = (future.result(), None, "Connected")
             except SourceError as error:
-                results[source_name] = (None, str(error))
+                results[source_name] = (None, str(error), error.status)
             except Exception:
                 logger.error(
                     "Unexpected sync failure for %s (%s)",
@@ -611,24 +879,66 @@ def sync_sources(db: Session, force: bool = False) -> None:
                 results[source_name] = (
                     None,
                     "The source sync failed unexpectedly; check the backend logs.",
+                    "Error",
                 )
 
     completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
     for provider in due:
         status = statuses[provider.name]
-        items, error_message = results[provider.name]
+        items, error_message, result_status = results[provider.name]
         if error_message:
-            status.status = "Error"
+            status.status = result_status
             status.error_message = error_message
             status.detail = error_message
+            db.add(SyncHistoryModel(
+                source_name=provider.name,
+                started_at=now,
+                completed_at=completed_at,
+                status=result_status,
+                records_collected=0,
+                error_message=error_message,
+            ))
             continue
         assert items is not None
-        item_count = _persist_items(db, provider.name, items)
+        unique_items = _unique_items(items)
+        item_count = _persist_items(db, provider.name, unique_items)
         status.status = "Connected"
         status.error_message = None
         status.items_synced = item_count
         status.last_success_at = completed_at
         status.detail = f"Last sync received {item_count} current records."
+        db.add(SyncHistoryModel(
+            source_name=provider.name,
+            started_at=now,
+            completed_at=completed_at,
+            status="Connected",
+            records_collected=item_count,
+        ))
+        tracked_keywords = db.scalars(
+            select(TrackedKeywordModel).where(TrackedKeywordModel.is_active.is_(True))
+        ).all()
+        for tracked in tracked_keywords:
+            pattern = re.compile(
+                rf"(?<!\w){re.escape(tracked.keyword.casefold())}(?!\w)",
+                flags=re.IGNORECASE,
+            )
+            matching = [
+                item for item in unique_items
+                if pattern.search(f"{item.get('title', '')} {item.get('text', '')}")
+            ]
+            engagement_values = [
+                sum(value for value in (item.get("likes"), item.get("comments"), item.get("shares")) if value is not None)
+                for item in matching
+                if any(value is not None for value in (item.get("likes"), item.get("comments"), item.get("shares")))
+            ]
+            db.add(TrendSnapshotModel(
+                keyword=tracked.keyword,
+                platform=provider.name,
+                mentions=len(matching),
+                engagement=sum(engagement_values) if engagement_values else None,
+                engagement_records=len(engagement_values),
+                recorded_at=completed_at,
+            ))
     db.commit()
 
 
@@ -649,6 +959,8 @@ def serialize_feed_item(item: FeedItemModel) -> dict[str, Any]:
     if timestamp and timestamp.tzinfo is None:
         timestamp = timestamp.replace(tzinfo=timezone.utc)
     return {
+        "id": item.id,
+        "external_id": item.external_id,
         "source": item.source,
         "author": item.author,
         "author_verified": item.author_verified,
@@ -656,6 +968,7 @@ def serialize_feed_item(item: FeedItemModel) -> dict[str, Any]:
         "text": item.text or "",
         "url": item.url,
         "timestamp": timestamp.isoformat() if timestamp else None,
+        "collected_at": item.collected_at.isoformat() + "Z" if item.collected_at else None,
         "language": item.language,
         "likes": item.likes,
         "comments": item.comments,
@@ -663,4 +976,10 @@ def serialize_feed_item(item: FeedItemModel) -> dict[str, Any]:
         "views": item.views,
         "location": item.location,
         "content_type": item.content_type,
+        "engagement_count": (
+            sum(value for value in (item.likes, item.comments, item.shares) if value is not None)
+            if any(value is not None for value in (item.likes, item.comments, item.shares))
+            else None
+        ),
+        "source_metadata": item.raw_metadata or {},
     }

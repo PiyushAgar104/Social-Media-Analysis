@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import JSON, Boolean, Column, DateTime, Float, Index, Integer, String, create_engine, inspect, text
+from sqlalchemy import JSON, Boolean, Column, DateTime, Float, Index, Integer, String, create_engine, func
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from .config import settings
@@ -40,6 +40,7 @@ class FeedItemModel(Base):
     text = Column(String, nullable=True)
     url = Column(String, nullable=True)
     timestamp = Column(DateTime, nullable=True)
+    collected_at = Column(DateTime, nullable=True)
     language = Column(String, nullable=True)
     content_type = Column(String, default="social")
     likes = Column(Integer, nullable=True)
@@ -98,6 +99,53 @@ class DeepfakeDetectionModel(Base):
     created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
 
 
+class TrackedKeywordModel(Base):
+    __tablename__ = "tracked_keywords"
+
+    id = Column(Integer, primary_key=True, index=True)
+    keyword = Column(String(100), nullable=False, unique=True)
+    category = Column(String(100), nullable=True)
+    is_active = Column(Boolean, nullable=False, default=True)
+    created_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+Index(
+    "uq_tracked_keyword_lower",
+    func.lower(TrackedKeywordModel.keyword),
+    unique=True,
+)
+
+
+class TrendSnapshotModel(Base):
+    __tablename__ = "trend_snapshots"
+
+    id = Column(Integer, primary_key=True, index=True)
+    keyword = Column(String(100), nullable=False)
+    platform = Column(String(100), nullable=False)
+    mentions = Column(Integer, nullable=False, default=0)
+    engagement = Column(Integer, nullable=True)
+    engagement_records = Column(Integer, nullable=False, default=0)
+    recorded_at = Column(DateTime, default=datetime.utcnow, nullable=False)
+
+
+Index("ix_trend_snapshots_keyword_platform_recorded", TrendSnapshotModel.keyword, TrendSnapshotModel.platform, TrendSnapshotModel.recorded_at)
+
+
+class SyncHistoryModel(Base):
+    __tablename__ = "sync_history"
+
+    id = Column(Integer, primary_key=True, index=True)
+    source_name = Column(String(100), nullable=False)
+    started_at = Column(DateTime, nullable=False)
+    completed_at = Column(DateTime, nullable=False)
+    status = Column(String(40), nullable=False)
+    records_collected = Column(Integer, nullable=False, default=0)
+    error_message = Column(String, nullable=True)
+
+
+Index("ix_sync_history_source_started", SyncHistoryModel.source_name, SyncHistoryModel.started_at)
+
+
 def get_engine():
     url = settings.DATABASE_URL
     if url.startswith("postgres://"):
@@ -113,26 +161,9 @@ SessionLocal = sessionmaker(bind=engine, autocommit=False, autoflush=False, futu
 
 
 def init_db() -> None:
-    Base.metadata.create_all(bind=engine)
-    column_updates = {
-        "source_status": {
-            "last_success_at": "TIMESTAMP",
-            "items_synced": "INTEGER NOT NULL DEFAULT 0",
-            "error_message": "VARCHAR",
-        },
-        "feed_items": {
-            "author_verified": "BOOLEAN",
-        },
-    }
-    inspector = inspect(engine)
-    with engine.begin() as connection:
-        for table_name, columns in column_updates.items():
-            existing = {column["name"] for column in inspector.get_columns(table_name)}
-            for name, definition in columns.items():
-                if name not in existing:
-                    connection.execute(
-                        text(f"ALTER TABLE {table_name} ADD COLUMN {name} {definition}")
-                    )
+    from .migrations import run_migrations
+
+    run_migrations(engine)
 
 
 def get_db() -> Session:

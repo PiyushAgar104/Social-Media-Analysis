@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 import hmac
@@ -11,7 +11,8 @@ import re
 from fastapi import FastAPI, File, Header, HTTPException, Query, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import desc, func, select
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, func, or_, select
 from starlette.concurrency import run_in_threadpool
 
 from .config import settings
@@ -20,6 +21,9 @@ from .database import (
     FeedItemModel,
     SessionLocal,
     SourceStatusModel,
+    SyncHistoryModel,
+    TrackedKeywordModel,
+    TrendSnapshotModel,
     init_db,
 )
 from .deepfake import DeepfakeUnavailable, InvalidMedia, analyze_media
@@ -31,9 +35,16 @@ from .ingestion import (
     serialize_source_status,
     sync_sources,
 )
+from .scheduler import start_scheduler, stop_scheduler
 
 app = FastAPI(title="TrendTrace AI", version="2.0.0")
 logger = logging.getLogger(__name__)
+
+
+class KeywordPayload(BaseModel):
+    keyword: str = Field(min_length=1, max_length=100)
+    category: str | None = Field(default=None, max_length=100)
+
 
 app.add_middleware(
     CORSMiddleware,
@@ -70,6 +81,12 @@ def _sentiment(text: str) -> str:
     return "positive" if positive > negative else "negative"
 
 
+def _utc_naive(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(timezone.utc).replace(tzinfo=None)
+
+
 def _live_dashboard(db: Any) -> dict[str, Any]:
     sources = db.scalars(select(SourceStatusModel).order_by(SourceStatusModel.name)).all()
     total_records = db.scalar(select(func.count()).select_from(FeedItemModel)) or 0
@@ -84,6 +101,7 @@ def _live_dashboard(db: Any) -> dict[str, Any]:
 
     term_sources: dict[str, set[str]] = defaultdict(set)
     term_sentiment: dict[str, list[str]] = defaultdict(list)
+    term_engagement: dict[str, list[int]] = defaultdict(list)
     geography: Counter[str] = Counter()
     for row in feed:
         if row.get("location"):
@@ -93,6 +111,8 @@ def _live_dashboard(db: Any) -> dict[str, Any]:
             if clean_term not in STOP_WORDS and not clean_term.isdigit():
                 term_sources[clean_term].add(row["source"])
                 term_sentiment[clean_term].append(row["sentiment"])
+                if row["engagement_count"] is not None:
+                    term_engagement[clean_term].append(row["engagement_count"])
 
     trends = []
     ranked_terms = sorted(
@@ -109,6 +129,7 @@ def _live_dashboard(db: Any) -> dict[str, Any]:
             "name": f"#{term}",
             "volume": len(scores),
             "sentiment": sentiment,
+            "engagement": sum(term_engagement[term]) if term_engagement[term] else None,
             "risk": None,
             "velocity": None,
             "signal": f"Observed in {len(matching_sources)} source(s)",
@@ -141,8 +162,8 @@ def _live_dashboard(db: Any) -> dict[str, Any]:
         "kpis": [
             {"label": "Persisted records", "value": str(total_records), "change": None, "trend": "neutral"},
             {"label": "Connected sources", "value": str(connected_count), "change": None, "trend": "neutral"},
-            {"label": "Positive sentiment", "value": str(sum(row["sentiment"] == "positive" for row in feed)), "change": None, "trend": "neutral"},
-            {"label": "Negative sentiment", "value": str(sum(row["sentiment"] == "negative" for row in feed)), "change": None, "trend": "neutral"},
+            {"label": "Positive in feed", "value": str(sum(row["sentiment"] == "positive" for row in feed)), "change": None, "trend": "neutral"},
+            {"label": "Negative in feed", "value": str(sum(row["sentiment"] == "negative" for row in feed)), "change": None, "trend": "neutral"},
         ],
         "trend_series": trend_series,
         "trends": trends,
@@ -154,32 +175,21 @@ def _live_dashboard(db: Any) -> dict[str, Any]:
 
 
 def get_source_status(db: Any) -> list[dict[str, Any]]:
-    configured = {
-        "Reddit": bool(settings.REDDIT_CLIENT_ID and settings.REDDIT_CLIENT_SECRET),
-        "YouTube": bool(settings.YOUTUBE_API_KEY),
-        "X": bool(settings.X_BEARER_TOKEN),
-        "Instagram": bool(settings.META_ACCESS_TOKEN and settings.INSTAGRAM_USER_ID),
-        "Facebook": bool(settings.META_ACCESS_TOKEN and settings.META_PAGE_ID),
-        "LinkedIn": bool(settings.LINKEDIN_ACCESS_TOKEN and settings.LINKEDIN_AUTHOR_URN),
-        "GDELT": bool(settings.GDELT_API_URL),
-        "News RSS": bool(settings.NEWS_RSS_URLS.strip()),
-    }
     configured_rows = {
         row.name: row
         for row in db.scalars(select(SourceStatusModel)).all()
     }
-    missing_configuration = {provider.name: provider.missing_configuration for provider in get_providers()}
     result = []
-    for name, is_configured in configured.items():
-        row = configured_rows.get(name)
-        if not is_configured:
-            status, detail = "Not Configured", missing_configuration[name]
+    for provider in get_providers():
+        row = configured_rows.get(provider.name)
+        if provider.missing_configuration:
+            status, detail = provider.missing_status, provider.missing_configuration
         elif row is None:
             status, detail = "Not Synced", "Waiting for the first live sync."
         else:
             status, detail = row.status, row.detail
         result.append({
-            "name": name,
+            "name": provider.name,
             "status": status,
             "detail": detail,
             "last_checked": row.last_checked.isoformat() + "Z" if row and row.last_checked else None,
@@ -193,6 +203,12 @@ def get_source_status(db: Any) -> list[dict[str, Any]]:
 @app.on_event("startup")
 def startup_event() -> None:
     init_db()
+    start_scheduler()
+
+
+@app.on_event("shutdown")
+def shutdown_event() -> None:
+    stop_scheduler()
 
 
 @app.get("/api/health")
@@ -204,6 +220,236 @@ def health() -> dict[str, Any]:
 def sources() -> dict[str, Any]:
     with SessionLocal() as db:
         return {"sources": get_source_status(db)}
+
+
+@app.get("/api/posts")
+def posts(
+    source: str | None = None,
+    keyword: str | None = Query(default=None, max_length=100),
+    since: datetime | None = None,
+    until: datetime | None = None,
+    limit: int = Query(default=50, ge=1, le=100),
+    offset: int = Query(default=0, ge=0),
+) -> dict[str, Any]:
+    statement = select(FeedItemModel)
+    filters = []
+    if source:
+        filters.append(FeedItemModel.source == source)
+    if keyword and keyword.strip():
+        value = keyword.strip()
+        filters.append(or_(
+            FeedItemModel.title.contains(value, autoescape=True),
+            FeedItemModel.text.contains(value, autoescape=True),
+        ))
+    if since:
+        filters.append(FeedItemModel.timestamp >= _utc_naive(since))
+    if until:
+        filters.append(FeedItemModel.timestamp <= _utc_naive(until))
+    if filters:
+        statement = statement.where(*filters)
+    with SessionLocal() as db:
+        total = db.scalar(select(func.count()).select_from(statement.subquery())) or 0
+        rows = db.scalars(
+            statement.order_by(
+                desc(FeedItemModel.timestamp).nulls_last(),
+                desc(FeedItemModel.id),
+            ).limit(limit).offset(offset)
+        ).all()
+        return {
+            "posts": [serialize_feed_item(row) for row in rows],
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+        }
+
+
+@app.get("/api/trends")
+def trends(
+    days: int = Query(default=7, ge=1, le=90),
+    platform: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    since = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=days)
+    statement = select(FeedItemModel).where(FeedItemModel.timestamp >= since)
+    if platform:
+        statement = statement.where(FeedItemModel.source == platform)
+    with SessionLocal() as db:
+        rows = db.scalars(statement).all()
+        snapshot_statement = select(TrendSnapshotModel).where(TrendSnapshotModel.recorded_at >= since)
+        if platform:
+            snapshot_statement = snapshot_statement.where(TrendSnapshotModel.platform == platform)
+        snapshots = db.scalars(
+            snapshot_statement.order_by(
+                desc(TrendSnapshotModel.recorded_at),
+                desc(TrendSnapshotModel.id),
+            ).limit(500)
+        ).all()
+
+    aggregates: dict[tuple[str, str], dict[str, Any]] = {}
+    for row in rows:
+        text = f"{row.title} {row.text or ''}".lower()
+        for term in set(re.findall(r"(?<!\w)#?[\w-]{3,}", text, flags=re.UNICODE)):
+            keyword = term.lstrip("#")
+            if keyword in STOP_WORDS or keyword.isdigit():
+                continue
+            key = (keyword, row.source)
+            aggregate = aggregates.setdefault(key, {
+                "keyword": keyword,
+                "platform": row.source,
+                "mentions": 0,
+                "engagement": 0,
+                "engagement_records": 0,
+            })
+            aggregate["mentions"] += 1
+            metrics = [value for value in (row.likes, row.comments, row.shares) if value is not None]
+            if metrics:
+                aggregate["engagement"] += sum(metrics)
+                aggregate["engagement_records"] += 1
+
+    ranked = sorted(
+        aggregates.values(),
+        key=lambda item: (item["mentions"], item["engagement"]),
+        reverse=True,
+    )[:limit]
+    for item in ranked:
+        if not item["engagement_records"]:
+            item["engagement"] = None
+    return {
+        "window_days": days,
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "trends": ranked,
+        "records_analyzed": len(rows),
+        "tracked_keyword_snapshots": [
+            {
+                "keyword": row.keyword,
+                "platform": row.platform,
+                "mentions": row.mentions,
+                "engagement": row.engagement,
+                "engagement_records": row.engagement_records,
+                "recorded_at": row.recorded_at.isoformat() + "Z",
+            }
+            for row in snapshots
+        ],
+    }
+
+
+@app.get("/api/analytics")
+def analytics(
+    source: str | None = None,
+    since: datetime | None = None,
+    until: datetime | None = None,
+) -> dict[str, Any]:
+    statement = select(FeedItemModel)
+    filters = []
+    if source:
+        filters.append(FeedItemModel.source == source)
+    if since:
+        filters.append(FeedItemModel.timestamp >= _utc_naive(since))
+    if until:
+        filters.append(FeedItemModel.timestamp <= _utc_naive(until))
+    if filters:
+        statement = statement.where(*filters)
+    with SessionLocal() as db:
+        rows = db.scalars(statement).all()
+
+    platform_counts: Counter[str] = Counter(row.source for row in rows)
+    sentiment_counts: Counter[str] = Counter(
+        _sentiment(f"{row.title} {row.text or ''}") for row in rows
+    )
+    engagement_values = [
+        sum(value for value in (row.likes, row.comments, row.shares) if value is not None)
+        for row in rows
+        if any(value is not None for value in (row.likes, row.comments, row.shares))
+    ]
+    return {
+        "records_analyzed": len(rows),
+        "platform_counts": dict(platform_counts),
+        "sentiment_counts": dict(sentiment_counts),
+        "sentiment_method": "English keyword heuristic; not machine learning and not supported for every language.",
+        "engagement_total": sum(engagement_values) if engagement_values else None,
+        "records_with_engagement_metrics": len(engagement_values),
+        "records_without_engagement_metrics": len(rows) - len(engagement_values),
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+@app.get("/api/keywords")
+def keywords() -> dict[str, Any]:
+    with SessionLocal() as db:
+        rows = db.scalars(
+            select(TrackedKeywordModel)
+            .where(TrackedKeywordModel.is_active.is_(True))
+            .order_by(TrackedKeywordModel.keyword)
+        ).all()
+        return {
+            "keywords": [
+                {
+                    "id": row.id,
+                    "keyword": row.keyword,
+                    "category": row.category,
+                    "is_active": row.is_active,
+                    "created_at": row.created_at.isoformat() + "Z",
+                }
+                for row in rows
+            ],
+        }
+
+
+@app.post("/api/keywords", status_code=201)
+def create_keyword(payload: KeywordPayload) -> dict[str, Any]:
+    keyword = payload.keyword.strip()
+    if not keyword:
+        raise HTTPException(status_code=422, detail="Keyword cannot be blank.")
+    with SessionLocal() as db:
+        existing = db.scalar(
+            select(TrackedKeywordModel).where(
+                func.lower(TrackedKeywordModel.keyword) == keyword.lower()
+            )
+        )
+        if existing:
+            raise HTTPException(status_code=409, detail="Keyword is already tracked.")
+        row = TrackedKeywordModel(keyword=keyword, category=payload.category)
+        db.add(row)
+        db.commit()
+        db.refresh(row)
+        return {
+            "id": row.id,
+            "keyword": row.keyword,
+            "category": row.category,
+            "is_active": row.is_active,
+            "created_at": row.created_at.isoformat() + "Z",
+        }
+
+
+@app.get("/api/sync/history")
+def sync_history(
+    source: str | None = None,
+    limit: int = Query(default=50, ge=1, le=200),
+) -> dict[str, Any]:
+    statement = select(SyncHistoryModel)
+    if source:
+        statement = statement.where(SyncHistoryModel.source_name == source)
+    with SessionLocal() as db:
+        rows = db.scalars(
+            statement.order_by(
+                desc(SyncHistoryModel.started_at),
+                desc(SyncHistoryModel.id),
+            ).limit(limit)
+        ).all()
+        return {
+            "history": [
+                {
+                    "id": row.id,
+                    "source": row.source_name,
+                    "started_at": row.started_at.isoformat() + "Z",
+                    "completed_at": row.completed_at.isoformat() + "Z",
+                    "status": row.status,
+                    "records_collected": row.records_collected,
+                    "error_message": row.error_message,
+                }
+                for row in rows
+            ],
+        }
 
 
 @app.get("/api/dashboard")

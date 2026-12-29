@@ -34,6 +34,7 @@ type Trend = {
   name: string
   volume: number
   sentiment: number
+  engagement?: number | null
   risk: number | null
   velocity: number | null
   signal: string
@@ -72,6 +73,14 @@ type SourceStatus = {
 type Geography = {
   region: string
   value: number
+}
+
+type TrackedKeyword = {
+  id: number
+  keyword: string
+  category: string | null
+  is_active: boolean
+  created_at: string
 }
 
 type DashboardResponse = {
@@ -150,11 +159,16 @@ function getStatusClass(status: string): string {
     case 'Connected':
       return 'border-emerald-500/40 bg-emerald-500/10 text-emerald-300'
     case 'Error':
+    case 'Unavailable':
+    case 'Rate Limited':
       return 'border-amber-500/40 bg-amber-500/10 text-amber-300'
+    case 'Permission Required':
+      return 'border-orange-500/40 bg-orange-500/10 text-orange-300'
     case 'Syncing':
       return 'border-blue-500/40 bg-blue-500/10 text-blue-300'
     case 'Not Synced':
     case 'Not Configured':
+    case 'Credentials Required':
     default:
       return 'border-slate-500/40 bg-slate-500/10 text-slate-300'
   }
@@ -173,6 +187,11 @@ function AppContents() {
   const [feedPaused, setFeedPaused] = useState(false)
   const [platformFilter, setPlatformFilter] = useState('All')
   const [sentimentFilter, setSentimentFilter] = useState<FeedFilter>('all')
+  const [feedSearch, setFeedSearch] = useState('')
+  const [feedStartDate, setFeedStartDate] = useState('')
+  const [feedEndDate, setFeedEndDate] = useState('')
+  const [feedPage, setFeedPage] = useState(1)
+  const [keywordInput, setKeywordInput] = useState('')
   const [selectedFile, setSelectedFile] = useState<File | null>(null)
   const [previewUrl, setPreviewUrl] = useState<string | null>(null)
   const [uploadStatus, setUploadStatus] = useState('Ready for upload')
@@ -244,6 +263,24 @@ function AppContents() {
     ).data,
   })
 
+  const trackedKeywordsQuery = useQuery({
+    queryKey: ['tracked-keywords'],
+    queryFn: async () => (
+      await axios.get<{ keywords: TrackedKeyword[] }>(`${apiBase}/api/keywords`)
+    ).data.keywords,
+    staleTime: 15000,
+  })
+
+  const addTrackedKeyword = useMutation({
+    mutationFn: async (keyword: string) => (
+      await axios.post<TrackedKeyword>(`${apiBase}/api/keywords`, { keyword })
+    ).data,
+    onSuccess: async () => {
+      setKeywordInput('')
+      await queryClient.invalidateQueries({ queryKey: ['tracked-keywords'] })
+    },
+  })
+
   const { data, isLoading, error } = useQuery({
     queryKey: ['dashboard', 'live'],
     queryFn: fetchDashboard,
@@ -279,33 +316,51 @@ function AppContents() {
   const filteredStreamRows = streamRows.filter((item) =>
     (platformFilter === 'All' || item.platform === platformFilter)
     && (sentimentFilter === 'all' || item.sentiment === sentimentFilter)
+    && (!feedSearch.trim() || `${item.headline} ${item.text ?? ''} ${item.author}`.toLowerCase().includes(feedSearch.trim().toLowerCase()))
+    && (!feedStartDate || Boolean(item.timestamp && item.timestamp.slice(0, 10) >= feedStartDate))
+    && (!feedEndDate || Boolean(item.timestamp && item.timestamp.slice(0, 10) <= feedEndDate))
   )
+  const feedPageSize = 20
+  const feedPageCount = Math.max(1, Math.ceil(filteredStreamRows.length / feedPageSize))
+  const visibleFeedPage = Math.min(feedPage, feedPageCount)
+  const paginatedStreamRows = filteredStreamRows.slice((visibleFeedPage - 1) * feedPageSize, visibleFeedPage * feedPageSize)
 
   const analyticsRows = streamRows
   const analytics = useMemo(() => {
     const totalMentions = analyticsRows.length
-    const engagement = analyticsRows.reduce((sum, item) => sum + (item.engagement ?? 0), 0)
+    const engagementRows = analyticsRows.filter((item) => item.engagement !== null)
+    const engagement = engagementRows.length
+      ? engagementRows.reduce((sum, item) => sum + (item.engagement ?? 0), 0)
+      : null
     const positive = analyticsRows.filter((item) => item.sentiment === 'positive').length
     const negative = analyticsRows.filter((item) => item.sentiment === 'negative').length
     const neutral = analyticsRows.filter((item) => item.sentiment === 'neutral').length
     const topics = dashboard.trends.map((trend) => ({
       topic: trend.name,
       mentions: trend.volume,
-      engagement: 0,
+      engagement: trend.engagement ?? null,
       sentiment: trend.sentiment,
       risk: null,
       velocity: 'Not available',
     }))
     const platformNames = [...new Set(analyticsRows.map((item) => item.platform))]
-    const platformData = platformNames.map((platform) => ({
-      platform,
-      value: analyticsRows.filter((item) => item.platform === platform).length,
-      engagement: analyticsRows.filter((item) => item.platform === platform).reduce((sum, item) => sum + (item.engagement ?? 0), 0),
-      positive: analyticsRows.filter((item) => item.platform === platform && item.sentiment === 'positive').length,
-      neutral: analyticsRows.filter((item) => item.platform === platform && item.sentiment === 'neutral').length,
-      negative: analyticsRows.filter((item) => item.platform === platform && item.sentiment === 'negative').length,
-    }))
-    const platformContribution = platformData.map((item) => ({ name: item.platform, value: item.engagement }))
+    const platformData = platformNames.map((platform) => {
+      const sourceRows = analyticsRows.filter((item) => item.platform === platform)
+      const withEngagement = sourceRows.filter((item) => item.engagement !== null)
+      return {
+        platform,
+        value: sourceRows.length,
+        engagement: withEngagement.length
+          ? withEngagement.reduce((sum, item) => sum + (item.engagement ?? 0), 0)
+          : null,
+        positive: sourceRows.filter((item) => item.sentiment === 'positive').length,
+        neutral: sourceRows.filter((item) => item.sentiment === 'neutral').length,
+        negative: sourceRows.filter((item) => item.sentiment === 'negative').length,
+      }
+    })
+    const platformContribution = platformData.flatMap((item) =>
+      item.engagement === null ? [] : [{ name: item.platform, value: item.engagement }]
+    )
     const momentumByHour = new Map<string, Record<string, string | number>>()
     analyticsRows.forEach((item) => {
       if (!item.timestamp) return
@@ -622,7 +677,7 @@ function AppContents() {
             <div>
               <h2 className="text-xl font-semibold text-slate-900">Analysis</h2>
               <p className="mt-1 text-sm text-slate-500">
-                Calculated from current provider records; sentiment is a simple keyword heuristic.
+                Calculated from the latest dashboard sample (up to 200 records); sentiment is a simple keyword heuristic.
               </p>
             </div>
             <span className="text-xs uppercase tracking-[0.16em] text-blue-600">Refreshes every 30s</span>
@@ -659,6 +714,7 @@ function AppContents() {
             <div className="rounded-lg border border-slate-200 bg-white p-3">
               <h3 className="mb-2 text-sm font-semibold text-slate-800">Engagement trend</h3>
               <div className="h-60">
+                {analytics.engagementTrend.length ? (
                 <ResponsiveContainer width="100%" height="100%">
                   <LineChart data={analytics.engagementTrend}>
                     <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
@@ -668,9 +724,14 @@ function AppContents() {
                     <Line type="monotone" dataKey="engagement" stroke="#2563eb" strokeWidth={2} dot={{ r: 3 }} />
                   </LineChart>
                 </ResponsiveContainer>
+                ) : (
+                  <div className="flex h-full items-center justify-center rounded-md bg-slate-50 p-6 text-center text-sm text-slate-600">
+                    No interaction metrics were returned for timestamped records.
+                  </div>
+                )}
               </div>
             </div>
-            <div id="risk-analysis" className="rounded-lg border border-slate-200 bg-white p-3">
+            <div className="rounded-lg border border-slate-200 bg-white p-3">
               <h3 className="mb-2 text-sm font-semibold text-slate-800">Claim verification</h3>
               <div className="flex h-60 items-center justify-center rounded-md bg-slate-50 p-6 text-center text-sm text-slate-600">
                 No independent claim-verification model is configured. Content is not scored as true, false, safe, or risky.
@@ -686,7 +747,7 @@ function AppContents() {
                 <h2 className="text-xl font-semibold text-slate-900">Multi-Platform Social Media Analytics</h2>
                 <span className="rounded-full border border-blue-200 bg-blue-50 px-2 py-1 text-[10px] font-bold uppercase tracking-wide text-blue-700">{analytics.platformData.length} sources</span>
               </div>
-              <p className="mt-1 text-sm text-slate-500">Compare counts, available engagement, and keyword sentiment from fetched records. Missing metrics are not inferred.</p>
+              <p className="mt-1 text-sm text-slate-500">Compare counts, available engagement, and keyword sentiment from the latest dashboard sample (up to 200 records). Missing metrics are not inferred.</p>
             </div>
             <div className="flex flex-wrap gap-2 text-xs text-slate-500">
               {analytics.platformData.map(({ platform }) => <span key={platform} className="platform-label"><span className={`platform-icon platform-${platform.toLowerCase()}`}>{platform === 'YouTube' ? '▶' : platform === 'Reddit' ? '●' : platform === 'X' ? '𝕏' : platform === 'Instagram' ? '◎' : platform === 'Facebook' ? 'f' : platform === 'LinkedIn' ? 'in' : 'N'}</span>{platform}</span>)}
@@ -732,7 +793,7 @@ function AppContents() {
             </div>
             <div className="viz-card">
               <h3 className="viz-title">Platform contribution</h3>
-              <div className="grid items-center gap-3 sm:grid-cols-[1fr_1fr]">
+              {analytics.platformContribution.length ? <div className="grid items-center gap-3 sm:grid-cols-[1fr_1fr]">
                 <div className="h-56">
                   <ResponsiveContainer width="100%" height="100%">
                     <PieChart>
@@ -743,15 +804,15 @@ function AppContents() {
                     </PieChart>
                   </ResponsiveContainer>
                 </div>
-                <div className="space-y-2 text-xs">{analytics.platformContribution.map((item, index) => <div key={item.name} className="flex items-center justify-between"><span className="flex items-center gap-2 text-slate-600"><span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: ['#111827', '#ff4500', '#dc2626', '#2563eb', '#16a34a', '#7c3aed', '#0891b2', '#be123c'][index % 8] }} />{item.name}</span><strong className="text-slate-800">{Math.round((item.value / Math.max(analytics.engagement, 1)) * 100)}%</strong></div>)}</div>
-              </div>
+                <div className="space-y-2 text-xs">{analytics.platformContribution.map((item, index) => <div key={item.name} className="flex items-center justify-between"><span className="flex items-center gap-2 text-slate-600"><span className="h-2.5 w-2.5 rounded-full" style={{ backgroundColor: ['#111827', '#ff4500', '#dc2626', '#2563eb', '#16a34a', '#7c3aed', '#0891b2', '#be123c'][index % 8] }} />{item.name}</span><strong className="text-slate-800">{analytics.engagement === null ? 'Not reported' : `${Math.round((item.value / Math.max(analytics.engagement, 1)) * 100)}%`}</strong></div>)}</div>
+              </div> : <p className="py-12 text-center text-sm text-slate-500">No interaction metrics have been reported by the available sources.</p>}
             </div>
           </div>
           <div className="viz-card mt-5">
             <div className="mb-3 flex items-center justify-between">
               <div>
                 <h3 className="viz-title">Records by source</h3>
-                <p className="text-xs text-slate-500">Fetched item counts only; no cross-platform propagation is inferred.</p>
+                <p className="text-xs text-slate-500">Counts in the latest dashboard sample (up to 200 items); no cross-platform propagation is inferred.</p>
               </div>
               <span className="text-xs font-semibold text-blue-600">{analytics.totalMentions} records</span>
             </div>
@@ -761,7 +822,7 @@ function AppContents() {
                   <div className="flex items-center gap-2 text-sm font-semibold text-slate-700"><span className={`platform-icon platform-${item.platform.toLowerCase()}`}>{item.platform === 'YouTube' ? '▶' : item.platform === 'Reddit' ? '●' : item.platform === 'X' ? '𝕏' : 'N'}</span>{item.platform}</div>
                   <div className="h-3 overflow-hidden rounded-full bg-slate-100"><div className="h-full rounded-full bg-blue-500" style={{ width: `${Math.min(100, item.value / Math.max(...analytics.platformData.map((row) => row.value), 1) * 100)}%` }} /></div>
                   <span className="text-xs text-slate-500">{item.value} records</span>
-                  <span className="text-xs font-semibold text-blue-600">{item.engagement} known interactions</span>
+                  <span className="text-xs font-semibold text-blue-600">{item.engagement?.toLocaleString() ?? 'Not reported'} known interactions</span>
                   <span className="text-xs text-slate-500">Risk not assessed</span>
                 </div>
               ))}
@@ -778,6 +839,24 @@ function AppContents() {
               </div>
               <span className="text-xs uppercase tracking-[0.18em] text-blue-600">signal map</span>
             </div>
+            <form className="mb-3 flex flex-wrap gap-2" onSubmit={(event) => {
+              event.preventDefault()
+              const keyword = keywordInput.trim()
+              if (keyword) addTrackedKeyword.mutate(keyword)
+            }}>
+              <input aria-label="Keyword to track" value={keywordInput} onChange={(event) => setKeywordInput(event.target.value)} maxLength={100} className="min-w-0 flex-1 rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900" placeholder="Add a keyword to track" />
+              <button type="submit" disabled={!keywordInput.trim() || addTrackedKeyword.isPending} className="button-primary disabled:opacity-50">
+                {addTrackedKeyword.isPending ? 'Saving…' : 'Track keyword'}
+              </button>
+            </form>
+            {addTrackedKeyword.isError && <p role="alert" className="mb-3 text-sm text-rose-600">Could not save this keyword. It may already be tracked or the API may be unavailable.</p>}
+            {trackedKeywordsQuery.isError && <p role="alert" className="mb-3 text-sm text-rose-600">Tracked keywords could not be loaded from the API.</p>}
+            {trackedKeywordsQuery.data?.length ? (
+              <div className="mb-3 flex flex-wrap gap-2">
+                {trackedKeywordsQuery.data.map((item) => <span key={item.id} className="rounded-full border border-blue-200 bg-blue-50 px-3 py-1 text-xs text-blue-800">{item.keyword}</span>)}
+              </div>
+            ) : null}
+            <p className="mb-4 text-xs text-slate-500">Tracked terms are added to keyword-search providers and sampled on their next successful sync.</p>
             <div className="overflow-x-auto">
               <table className="min-w-full border-separate border-spacing-y-2 text-left">
                 <thead>
@@ -930,8 +1009,22 @@ function AppContents() {
                 <button key={sentiment} type="button" onClick={() => setSentimentFilter(sentiment)} className={sentimentFilter === sentiment ? 'filter-button active' : 'filter-button'}>{sentiment}</button>
               ))}
             </div>
+            <div className="mb-4 grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+              <input aria-label="Search feed" value={feedSearch} onChange={(event) => setFeedSearch(event.target.value)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm text-slate-900" placeholder="Search post text or author" />
+              <label className="flex items-center gap-2 text-xs text-slate-500">From <input aria-label="Feed start date" type="date" value={feedStartDate} onChange={(event) => setFeedStartDate(event.target.value)} className="min-w-0 rounded-lg border border-slate-300 px-2 py-2 text-sm text-slate-900" /></label>
+              <label className="flex items-center gap-2 text-xs text-slate-500">To <input aria-label="Feed end date" type="date" value={feedEndDate} onChange={(event) => setFeedEndDate(event.target.value)} className="min-w-0 rounded-lg border border-slate-300 px-2 py-2 text-sm text-slate-900" /></label>
+              <div className="flex items-center justify-between gap-2 text-xs text-slate-500">
+                <span>{filteredStreamRows.length} matching records</span>
+                <div className="flex items-center gap-2">
+                  <button type="button" disabled={visibleFeedPage <= 1} onClick={() => setFeedPage((page) => Math.max(1, page - 1))} className="button-secondary disabled:opacity-40">Previous</button>
+                  <span>{visibleFeedPage}/{feedPageCount}</span>
+                  <button type="button" disabled={visibleFeedPage >= feedPageCount} onClick={() => setFeedPage((page) => Math.min(feedPageCount, page + 1))} className="button-secondary disabled:opacity-40">Next</button>
+                </div>
+              </div>
+            </div>
+            <p className="mb-3 text-xs text-slate-500">Feed filters apply to the latest 200 dashboard records. The posts API supports pagination across persisted records.</p>
             <div className="grid gap-3">
-              {filteredStreamRows.map((signal) => (
+              {paginatedStreamRows.map((signal) => (
                 <article key={`${signal.platform}-${signal.url ?? signal.headline}`} className="stream-row rounded-xl border border-slate-200 bg-white p-4 transition">
                   <div className="flex items-start justify-between gap-3">
                     <div>
@@ -960,6 +1053,11 @@ function AppContents() {
                   </div>
                 </article>
               ))}
+              {!paginatedStreamRows.length && (
+                <p className="rounded-xl border border-dashed border-slate-300 p-6 text-center text-sm text-slate-500">
+                  {dashboard.feed.length ? 'No records match these filters.' : 'No source records are available yet.'}
+                </p>
+              )}
             </div>
           </section>
 

@@ -6,10 +6,12 @@ class Settings(BaseSettings):
     CORS_ORIGINS: str = "http://localhost:5173,http://127.0.0.1:5173,https://social-media-analysis-ai.vercel.app"
     SYNC_INTERVAL_SECONDS: int = 60
     SYNC_SECRET: str = ""
+    ENABLE_SCHEDULER: bool = False
     SOCIAL_SEARCH_QUERY: str = "energy OR climate OR technology"
     YOUTUBE_SYNC_INTERVAL_SECONDS: int = 1200
     REDDIT_CLIENT_ID: str = ""
     REDDIT_CLIENT_SECRET: str = ""
+    REDDIT_USER_AGENT: str = "TrendTraceAI/1.0 (by u/replace-with-your-reddit-username)"
     YOUTUBE_API_KEY: str = ""
     X_BEARER_TOKEN: str = ""
     NEWS_RSS_URLS: str = "https://news.google.com/rss/search?q=energy%20OR%20climate%20OR%20technology&hl=en-US&gl=US&ceid=US:en"
@@ -21,6 +23,10 @@ class Settings(BaseSettings):
     LINKEDIN_ACCESS_TOKEN: str = ""
     LINKEDIN_AUTHOR_URN: str = ""
     LINKEDIN_API_VERSION: str = "202601"
+    BLUESKY_API_URL: str = "https://public.api.bsky.app"
+    MASTODON_INSTANCE_URL: str = ""
+    MASTODON_ACCESS_TOKEN: str = ""
+    GOOGLE_TRENDS_RSS_URL: str = ""
     DEEPFAKE_MODEL_ID: str = "prithivMLmods/Deep-Fake-Detector-v2-Model"
     DEEPFAKE_MODEL_REVISION: str = "3a99ae26f52c7ac7c3a53103b6cf3a8b617f7093"
     DEEPFAKE_CACHE_DIR: str = ""
