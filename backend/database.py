@@ -22,6 +22,11 @@ class SourceStatusModel(Base):
     last_checked = Column(DateTime, nullable=True)
     last_success_at = Column(DateTime, nullable=True)
     items_synced = Column(Integer, nullable=False, default=0)
+    records_fetched = Column(Integer, nullable=False, default=0)
+    records_inserted = Column(Integer, nullable=False, default=0)
+    records_updated = Column(Integer, nullable=False, default=0)
+    records_duplicate = Column(Integer, nullable=False, default=0)
+    records_failed = Column(Integer, nullable=False, default=0)
     error_message = Column(String, nullable=True)
 
 
@@ -41,6 +46,8 @@ class FeedItemModel(Base):
     url = Column(String, nullable=True)
     timestamp = Column(DateTime, nullable=True)
     collected_at = Column(DateTime, nullable=True)
+    first_collected_at = Column(DateTime, nullable=True)
+    verified_at = Column(DateTime, nullable=True)
     language = Column(String, nullable=True)
     content_type = Column(String, default="social")
     likes = Column(Integer, nullable=True)
@@ -140,6 +147,11 @@ class SyncHistoryModel(Base):
     completed_at = Column(DateTime, nullable=False)
     status = Column(String(40), nullable=False)
     records_collected = Column(Integer, nullable=False, default=0)
+    records_fetched = Column(Integer, nullable=False, default=0)
+    records_inserted = Column(Integer, nullable=False, default=0)
+    records_updated = Column(Integer, nullable=False, default=0)
+    records_duplicate = Column(Integer, nullable=False, default=0)
+    records_failed = Column(Integer, nullable=False, default=0)
     error_message = Column(String, nullable=True)
 
 

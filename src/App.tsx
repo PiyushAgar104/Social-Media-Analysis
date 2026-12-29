@@ -19,7 +19,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 type Kpi = {
   label: string
   value: string
-  change: string
+  change: string | null
   trend: 'up' | 'down' | 'neutral'
 }
 
@@ -61,6 +61,7 @@ type FeedItem = {
   shares?: number | null
   views: number | null
   location: string | null
+  verification_status?: string
   sentiment?: 'positive' | 'neutral' | 'negative'
 }
 
@@ -68,6 +69,41 @@ type SourceStatus = {
   name: string
   status: string
   detail: string
+  last_attempted_at?: string | null
+  last_success_at?: string | null
+  records_fetched?: number
+  records_inserted?: number
+  records_updated?: number
+  records_duplicate?: number
+  records_failed?: number
+  error_message?: string | null
+  verified?: boolean
+  collection_mode?: string
+  next_scheduled_at?: string | null
+}
+
+type SyncHistoryItem = {
+  id: number
+  source: string
+  started_at: string
+  completed_at: string
+  status: string
+  records_collected: number
+  records_fetched: number
+  records_inserted: number
+  records_updated: number
+  records_duplicate: number
+  records_failed: number
+  error_message: string | null
+}
+
+type DashboardMetrics = {
+  verified_records: number
+  unverified_historical_records: number
+  new_records_24h: number
+  active_sources: number
+  configured_sources: number
+  failed_sources: number
 }
 
 type Geography = {
@@ -89,6 +125,7 @@ type DashboardResponse = {
   status_message: string
   last_updated?: string | null
   record_count?: number
+  metrics: DashboardMetrics
   kpis: Kpi[]
   trend_series: TrendPoint[]
   trends: Trend[]
@@ -145,6 +182,14 @@ const emptyDashboard: DashboardResponse = {
   status_message: 'Waiting for the first live provider sync.',
   last_updated: null,
   record_count: 0,
+  metrics: {
+    verified_records: 0,
+    unverified_historical_records: 0,
+    new_records_24h: 0,
+    active_sources: 0,
+    configured_sources: 0,
+    failed_sources: 0,
+  },
   kpis: [],
   trend_series: [],
   trends: [],
@@ -271,6 +316,15 @@ function AppContents() {
     staleTime: 15000,
   })
 
+  const syncHistoryQuery = useQuery({
+    queryKey: ['sync-history'],
+    queryFn: async () => (
+      await axios.get<{ history: SyncHistoryItem[] }>(`${apiBase}/api/sync/history?limit=8`)
+    ).data.history,
+    staleTime: 15000,
+    refetchInterval: 30000,
+  })
+
   const addTrackedKeyword = useMutation({
     mutationFn: async (keyword: string) => (
       await axios.post<TrackedKeyword>(`${apiBase}/api/keywords`, { keyword })
@@ -281,14 +335,18 @@ function AppContents() {
     },
   })
 
-  const { data, isLoading, error } = useQuery({
+  const { data, isLoading, error, refetch, isFetching } = useQuery({
     queryKey: ['dashboard', 'live'],
     queryFn: fetchDashboard,
     staleTime: 6000,
     refetchInterval: feedPaused ? false : 30000,
   })
 
-  const dashboard = data ?? emptyDashboard
+  const dashboard = {
+    ...emptyDashboard,
+    ...data,
+    metrics: data?.metrics ?? emptyDashboard.metrics,
+  }
   const streamRows = useMemo(() => dashboard.feed.map((item) => {
     const engagementCounts = [item.likes, item.comments, item.shares].filter((value): value is number => value !== null && value !== undefined)
     const topic = item.title.match(/#[\p{L}\p{N}_]+/u)?.[0] ?? item.title
@@ -310,6 +368,7 @@ function AppContents() {
       velocity: 'Not available',
       url: item.url,
       text: item.text,
+      verificationStatus: item.verification_status ?? 'Unverified historical',
     }
   }), [dashboard.feed])
 
@@ -524,7 +583,9 @@ function AppContents() {
         <main id="dashboard" className="dashboard-main">
         <div className="topic-strip">
           <span className="topic-label">Topics to monitor</span>
-          {['#AI Technology', '#OpenAI', '#Climate Change', '#Bitcoin', '#Semiconductor', '#Cybersecurity'].map((topic) => <span key={topic} className="topic-chip">{topic}</span>)}
+          {trackedKeywordsQuery.data?.map((item) => <span key={item.id} className="topic-chip">{item.keyword}</span>)}
+          {!trackedKeywordsQuery.isLoading && !trackedKeywordsQuery.isError && !trackedKeywordsQuery.data?.length && <span className="topic-empty">No tracked keywords</span>}
+          {trackedKeywordsQuery.isError && <span className="topic-empty">Tracked keywords unavailable</span>}
         </div>
         <div className="mx-auto max-w-7xl">
         <header className="panel mb-6 overflow-hidden p-4 md:p-6">
@@ -539,8 +600,11 @@ function AppContents() {
 
             <div className="flex flex-wrap items-center justify-end gap-2">
               <div className="flex items-center gap-2 rounded-full border border-cyan-500/30 bg-slate-900 p-1">
-                <span className="rounded-full bg-cyan-500 px-4 py-2 text-sm font-medium text-slate-950">LIVE DATA</span>
+                <span className="rounded-full bg-cyan-500 px-4 py-2 text-sm font-medium text-slate-950">{dashboard.banner}</span>
               </div>
+              <button type="button" title="Reload the dashboard and sync providers that are due." onClick={() => void refetch()} disabled={isFetching} className="button-secondary disabled:opacity-50">
+                {isFetching ? 'Refreshing…' : 'Refresh dashboard'}
+              </button>
               <label className="flex items-center gap-2 rounded-full border border-slate-700 bg-slate-900 px-3 py-2 text-xs text-slate-300">
                 <span>Theme</span>
                 <select
@@ -560,9 +624,9 @@ function AppContents() {
         <section className="context-strip mb-6">
           <div className="flex flex-col gap-3 md:flex-row md:items-center md:justify-between">
             <div>
-              <div className="context-item"><span className="context-icon">▣</span><span>Connected sources:</span><strong>{dashboard.sources.filter((source) => source.status === 'Connected').map((source) => source.name).join(', ') || 'None'}</strong></div>
+              <div className="context-item"><span className="context-icon">▣</span><span>Verified sources:</span><strong>{dashboard.sources.filter((source) => source.verified).map((source) => source.name).join(', ') || 'None'}</strong></div>
             </div>
-            <div className="context-item"><span className="context-icon">▤</span><span>Persisted records:</span><strong>{(dashboard.record_count ?? analytics.totalMentions).toLocaleString()} · not independently verified</strong></div>
+            <div className="context-item"><span className="context-icon">▤</span><span>Persisted:</span><strong>{(dashboard.record_count ?? analytics.totalMentions).toLocaleString()} · {dashboard.metrics.verified_records.toLocaleString()} live-fetch verified</strong></div>
             <div className="context-item"><span className="context-icon green">◷</span><span>Last successful sync:</span><strong>{dashboard.last_updated ? new Date(dashboard.last_updated).toLocaleString() : 'Not yet synced'}</strong></div>
           </div>
         </section>
@@ -572,10 +636,10 @@ function AppContents() {
 
         <div className="mb-6 grid gap-4 md:grid-cols-2 xl:grid-cols-4">
           {[
-            { label: 'Persisted records', value: (dashboard.record_count ?? analytics.totalMentions).toLocaleString(), change: 'All stored records' },
-            { label: 'Observed topics', value: analytics.activeTrends.toString(), change: 'Current sample' },
-            { label: 'Positive sentiment estimate', value: analytics.positive.toString(), change: 'Keyword heuristic' },
-            { label: 'Independent risk assessment', value: 'Not configured', change: 'No classifier' },
+            { label: 'Live-fetch verified', value: dashboard.metrics.verified_records.toLocaleString(), change: 'Seen in a successful fetch' },
+            { label: 'Unverified historical', value: dashboard.metrics.unverified_historical_records.toLocaleString(), change: 'Not revalidated upstream' },
+            { label: 'New records · 24h', value: dashboard.metrics.new_records_24h.toLocaleString(), change: 'First collected in last 24h' },
+            { label: 'Verified sources', value: `${dashboard.metrics.active_sources}/${dashboard.metrics.configured_sources}`, change: `${dashboard.metrics.failed_sources} configured source(s) need attention` },
           ].map((metric) => (
             <article key={metric.label} className="panel p-4">
               <div className="flex items-center justify-between text-xs uppercase tracking-[0.18em] text-slate-400">
@@ -602,6 +666,7 @@ function AppContents() {
             </div>
 
             <div className="h-72">
+              {analytics.momentumSeries.length ? (
               <ResponsiveContainer width="100%" height="100%">
                 <LineChart data={analytics.momentumSeries}>
                   <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
@@ -619,6 +684,11 @@ function AppContents() {
                   ))}
                 </LineChart>
               </ResponsiveContainer>
+              ) : (
+                <div className="flex h-full items-center justify-center rounded-md bg-slate-50 p-6 text-center text-sm text-slate-600">
+                  No provider timestamps are available for this chart.
+                </div>
+              )}
             </div>
             <div className="mt-3 flex flex-wrap gap-4 text-xs text-slate-500">
               {analytics.platformData.map((platform, index) => <span key={platform.platform}><span className="mr-2 inline-block h-2 w-5 rounded-full" style={{ backgroundColor: ['#111827', '#f97316', '#dc2626', '#2563eb', '#16a34a', '#7c3aed', '#0891b2', '#be123c'][index % 8] }} />{platform.platform}</span>)}
@@ -645,6 +715,7 @@ function AppContents() {
                         <td className="py-2 font-semibold text-slate-800">{topic.momentum.toLocaleString()}</td>
                       </tr>
                     ))}
+                    {!analytics.topicMomentum.length && <tr><td colSpan={analytics.platformData.length + 2} className="py-6 text-center text-slate-500">No recurring topic terms in the current record sample.</td></tr>}
                   </tbody>
                 </table>
               </div>
@@ -654,7 +725,7 @@ function AppContents() {
           <div id="intelligence" className="panel p-4 md:p-5">
             <div className="mb-4 flex items-center justify-between">
               <h2 className="text-lg font-semibold text-white">Source status</h2>
-              <span className="text-xs uppercase tracking-[0.18em] text-slate-400">{dashboard.sources.filter((source) => source.status === 'Connected').length} connected</span>
+              <span className="text-xs uppercase tracking-[0.18em] text-slate-400">{dashboard.sources.filter((source) => source.verified).length} verified</span>
             </div>
             <div className="space-y-3">
               {dashboard.sources.map((source) => (
@@ -662,12 +733,46 @@ function AppContents() {
                   <div className="flex items-center justify-between gap-3">
                     <span className="font-medium text-slate-100">{source.name}</span>
                     <span className={`rounded-full border px-2 py-1 text-[10px] uppercase tracking-[0.18em] ${getStatusClass(source.status)}`}>
-                      {source.status}
+                      {source.verified ? 'Connected & Verified' : source.status}
                     </span>
                   </div>
                   <p className="mt-2 text-sm text-slate-300">{source.detail}</p>
+                  <div className="mt-3 grid gap-x-4 gap-y-1 text-[11px] text-slate-400 sm:grid-cols-2">
+                    <span>Last attempt: {source.last_attempted_at ? new Date(source.last_attempted_at).toLocaleString() : 'Not run'}</span>
+                    <span>Last success: {source.last_success_at ? new Date(source.last_success_at).toLocaleString() : 'None'}</span>
+                    <span>Latest run: {source.last_attempted_at ? `${source.records_fetched ?? 0} fetched · ${source.records_inserted ?? 0} added` : 'Not run'}</span>
+                    {source.last_attempted_at && <span>Updated: {source.records_updated ?? 0} · duplicates: {source.records_duplicate ?? 0} · failures: {source.records_failed ?? 0}</span>}
+                    <span>Collection: {source.collection_mode ?? 'Request-driven'}</span>
+                    {source.next_scheduled_at && <span>Next scheduled: {new Date(source.next_scheduled_at).toLocaleString()}</span>}
+                  </div>
+                  {source.error_message && <p className="mt-2 break-words text-xs text-rose-400">{source.error_message}</p>}
                 </div>
               ))}
+            </div>
+            <div className="mt-5 border-t border-slate-200 pt-4">
+              <div className="mb-3 flex items-center justify-between">
+                <h3 className="text-sm font-semibold text-slate-800">Recent collection history</h3>
+                <span className="text-[10px] uppercase tracking-wide text-slate-500">Provider runs</span>
+              </div>
+              {syncHistoryQuery.isError && <p role="alert" className="text-xs text-rose-500">Collection history could not be loaded.</p>}
+              {syncHistoryQuery.data?.length ? (
+                <div className="space-y-2">
+                  {syncHistoryQuery.data.map((run) => (
+                    <div key={run.id} className="rounded-lg border border-slate-200 bg-white p-2.5">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <strong className="truncate text-slate-700">{run.source}</strong>
+                        <span className={run.status === 'Connected' ? 'text-emerald-600' : 'text-amber-600'}>{run.status}</span>
+                      </div>
+                      <div className="mt-1 text-[10px] text-slate-500">
+                        {new Date(run.completed_at).toLocaleString()} · {run.records_fetched} fetched · {run.records_inserted} added · {run.records_duplicate} duplicates · {run.records_failed} failed
+                      </div>
+                      {run.error_message && <p className="mt-1 break-words text-[10px] text-rose-500">{run.error_message}</p>}
+                    </div>
+                  ))}
+                </div>
+              ) : !syncHistoryQuery.isLoading && !syncHistoryQuery.isError ? (
+                <p className="text-xs text-slate-500">No completed collection attempts yet.</p>
+              ) : null}
             </div>
           </div>
         </div>
@@ -1041,6 +1146,7 @@ function AppContents() {
                     <span>Topic: <strong>{signal.topic}</strong></span>
                     {signal.location !== 'Not provided by source' && <span>Source location: <strong>{signal.location}</strong></span>}
                     <span>Identity: <strong>{signal.credibility}</strong></span>
+                    <span>Record status: <strong>{signal.verificationStatus}</strong></span>
                     <span>Risk: <strong>Not assessed</strong></span>
                   </div>
                   <div className="mt-4 grid grid-cols-2 gap-3 text-sm sm:grid-cols-6">

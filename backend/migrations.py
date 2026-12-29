@@ -88,3 +88,24 @@ def run_migrations(engine: Engine) -> None:
                 "ON tracked_keywords (LOWER(keyword))"
             ))
         _record_migration(engine, 3)
+
+    if 4 not in applied:
+        _add_missing_columns(engine, "feed_items", {
+            "first_collected_at": "TIMESTAMP",
+            "verified_at": "TIMESTAMP",
+        })
+        _add_missing_columns(engine, "source_status", {
+            "records_fetched": "INTEGER NOT NULL DEFAULT 0",
+            "records_inserted": "INTEGER NOT NULL DEFAULT 0",
+            "records_updated": "INTEGER NOT NULL DEFAULT 0",
+            "records_duplicate": "INTEGER NOT NULL DEFAULT 0",
+            "records_failed": "INTEGER NOT NULL DEFAULT 0",
+        })
+        _add_missing_columns(engine, "sync_history", {
+            "records_fetched": "INTEGER NOT NULL DEFAULT 0",
+            "records_inserted": "INTEGER NOT NULL DEFAULT 0",
+            "records_updated": "INTEGER NOT NULL DEFAULT 0",
+            "records_duplicate": "INTEGER NOT NULL DEFAULT 0",
+            "records_failed": "INTEGER NOT NULL DEFAULT 0",
+        })
+        _record_migration(engine, 4)

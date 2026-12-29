@@ -8,7 +8,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from backend.database import Base, FeedItemModel
+from backend.database import Base, FeedItemModel, SyncHistoryModel
 from backend.main import KeywordPayload, analytics, app, create_keyword, posts, trends
 
 
@@ -81,9 +81,12 @@ class AnalyticsApiTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code, 409)
 
     def test_http_routes_return_documented_shapes_and_persist_keyword(self):
-        with patch("backend.main.init_db"), patch("backend.main.start_scheduler"), patch("backend.main.stop_scheduler"):
+        with patch("backend.main.init_db"), patch("backend.main.start_scheduler"), patch(
+            "backend.main.stop_scheduler"
+        ), patch("backend.main.sync_sources"):
             with TestClient(app) as client:
                 health_response = client.get("/api/health")
+                dashboard_response = client.get("/api/dashboard")
                 posts_response = client.get("/api/posts?source=Reddit&keyword=Climate&limit=1&offset=0")
                 analytics_response = client.get("/api/analytics")
                 trends_response = client.get("/api/trends?days=7")
@@ -95,6 +98,10 @@ class AnalyticsApiTests(unittest.TestCase):
                 history_response = client.get("/api/sync/history?limit=10")
 
         self.assertEqual(health_response.json()["status"], "ok")
+        dashboard = dashboard_response.json()
+        self.assertEqual(dashboard["metrics"]["verified_records"], 0)
+        self.assertEqual(dashboard["metrics"]["unverified_historical_records"], 2)
+        self.assertEqual(dashboard["feed"][0]["verification_status"], "Unverified historical")
         self.assertEqual(posts_response.status_code, 200)
         self.assertEqual(posts_response.json()["total"], 1)
         self.assertEqual(analytics_response.json()["records_analyzed"], 2)
@@ -102,10 +109,41 @@ class AnalyticsApiTests(unittest.TestCase):
         sources = {source["name"]: source for source in sources_response.json()["sources"]}
         self.assertEqual(sources["TikTok"]["status"], "Unavailable")
         self.assertEqual(sources["Google Trends API"]["status"], "Permission Required")
+        self.assertEqual(sources["News RSS"]["collection_mode"], "Request-driven")
+        self.assertIn("records_fetched", sources["News RSS"])
         self.assertEqual(keyword_response.status_code, 201)
         self.assertEqual(keyword_response.json()["keyword"], "climate")
         self.assertEqual(history_response.status_code, 200)
         self.assertEqual(history_response.json()["history"], [])
+
+    def test_sync_history_exposes_fetch_persistence_and_duplicate_counts(self):
+        started = datetime.now(timezone.utc).replace(tzinfo=None)
+        with self.factory() as db:
+            db.add(SyncHistoryModel(
+                source_name="News RSS",
+                started_at=started,
+                completed_at=started + timedelta(seconds=2),
+                status="Connected",
+                records_collected=2,
+                records_fetched=3,
+                records_inserted=2,
+                records_updated=0,
+                records_duplicate=1,
+                records_failed=0,
+            ))
+            db.commit()
+
+        with patch("backend.main.init_db"), patch("backend.main.start_scheduler"), patch(
+            "backend.main.stop_scheduler"
+        ):
+            with TestClient(app) as client:
+                result = client.get("/api/sync/history?source=News%20RSS").json()["history"]
+
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0]["records_fetched"], 3)
+        self.assertEqual(result[0]["records_inserted"], 2)
+        self.assertEqual(result[0]["records_duplicate"], 1)
+        self.assertEqual(result[0]["records_failed"], 0)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+from html import unescape
 from html.parser import HTMLParser
 import json
 import logging
@@ -48,16 +50,27 @@ class _HTMLText(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.parts: list[str] = []
+        self._hidden_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() in {"script", "style"}:
+            self._hidden_depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag.lower() in {"script", "style"} and self._hidden_depth:
+            self._hidden_depth -= 1
 
     def handle_data(self, data: str) -> None:
-        if data.strip():
+        if not self._hidden_depth and data.strip():
             self.parts.append(data.strip())
 
 
 def _plain_text(value: Any) -> str:
     parser = _HTMLText()
-    parser.feed(str(value or ""))
-    return re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
+    parser.feed(unescape(str(value or "")))
+    text = " ".join(parser.parts)
+    text = re.sub(r"(?:https?://|www\.)[^\s<>]+", " ", text, flags=re.IGNORECASE)
+    return re.sub(r"\s+", " ", unescape(text)).strip()
 
 
 @dataclass(frozen=True)
@@ -67,6 +80,14 @@ class Provider:
     missing_configuration: str | None = None
     minimum_interval_seconds: int = 0
     missing_status: str = "Credentials Required"
+
+
+@dataclass(frozen=True)
+class PersistenceCounts:
+    inserted: int = 0
+    updated: int = 0
+    duplicate: int = 0
+    failed: int = 0
 
 
 def _request_bytes(
@@ -161,14 +182,14 @@ def _base_item(
     text: Any = "",
     **fields: Any,
 ) -> dict[str, Any]:
-    title_text = re.sub(r"\s+", " ", str(title or "")).strip()
-    body_text = re.sub(r"\s+", " ", str(text or "")).strip()
+    body_text = _plain_text(text)
+    title_text = _plain_text(title) or body_text
     return {
         "source": source,
         "external_id": str(external_id or fields.get("url") or title_text),
         "author": fields.get("author"),
         "author_verified": fields.get("author_verified"),
-        "title": title_text[:1000] or "(untitled item)",
+        "title": title_text[:1000],
         "text": body_text[:10000],
         "url": fields.get("url"),
         "timestamp": _iso_timestamp(fields.get("timestamp")),
@@ -208,7 +229,7 @@ def _rss_text(element: ET.Element, name: str) -> str:
     return ""
 
 
-def parse_rss(xml_bytes: bytes, source: str) -> list[dict[str, Any]]:
+def parse_rss(xml_bytes: bytes, source: str, feed_url: str | None = None) -> list[dict[str, Any]]:
     try:
         root = ET.fromstring(xml_bytes)
     except ET.ParseError:
@@ -226,20 +247,59 @@ def parse_rss(xml_bytes: bytes, source: str) -> list[dict[str, Any]]:
                     link = child.attrib.get("href", "")
                     if link:
                         break
-        guid = _rss_text(entry, "guid") or _rss_text(entry, "id") or link
-        if not title or not (link or guid):
-            continue
         published = _rss_text(entry, "pubDate") or _rss_text(entry, "published") or _rss_text(entry, "updated")
         publisher = _rss_text(entry, "source") or _rss_text(entry, "author")
+        description = _rss_text(entry, "description") or _rss_text(entry, "content")
+        metadata: dict[str, Any] = {"feed_url": feed_url}
+        if source == "Google Trends RSS":
+            related_titles = []
+            related_urls = []
+            for related in entry.iter():
+                if related.tag.rsplit("}", 1)[-1] != "news_item":
+                    continue
+                related_title = _rss_text(related, "news_item_title")
+                related_snippet = _rss_text(related, "news_item_snippet")
+                related_url = _rss_text(related, "news_item_url")
+                related_source = _rss_text(related, "news_item_source")
+                if related_title:
+                    related_titles.append(related_title)
+                if related_snippet:
+                    related_titles.append(related_snippet)
+                if related_url:
+                    related_urls.append(related_url)
+                if related_source and not publisher:
+                    publisher = related_source
+            if related_titles:
+                description = " ".join(related_titles)
+            if related_urls:
+                link = related_urls[0]
+            metadata["approximate_search_traffic"] = _rss_text(entry, "approx_traffic") or None
+            metadata["related_article_urls"] = related_urls
+        guid = _rss_text(entry, "guid") or _rss_text(entry, "id")
+        if not title or not (link or guid):
+            continue
+        is_feed_link = bool(feed_url and link.rstrip("/") == feed_url.rstrip("/"))
+        if source == "Google Trends RSS" and feed_url:
+            identity = "|".join((source, feed_url, title.casefold(), published))
+            external_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        elif guid:
+            external_id = guid
+        elif link and not is_feed_link:
+            external_id = link
+        else:
+            identity = "|".join((source, feed_url or "", title.casefold(), published))
+            external_id = hashlib.sha256(identity.encode("utf-8")).hexdigest()
+        item_url = None if is_feed_link else link
         items.append(_base_item(
             source,
-            guid,
+            external_id,
             title,
-            _rss_text(entry, "description") or _rss_text(entry, "content"),
+            description,
             author=publisher or None,
-            url=link or None,
+            url=item_url or None,
             timestamp=published,
             content_type="news",
+            raw_metadata=metadata,
         ))
     return items[:50]
 
@@ -248,7 +308,7 @@ def fetch_rss() -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
     urls = [url.strip() for url in settings.NEWS_RSS_URLS.splitlines() if url.strip()]
     for url in urls[:5]:
-        items.extend(parse_rss(_request_bytes(url), "News RSS"))
+        items.extend(parse_rss(_request_bytes(url), "News RSS", feed_url=url))
     return items
 
 
@@ -256,7 +316,7 @@ def fetch_google_trends_rss() -> list[dict[str, Any]]:
     url = settings.GOOGLE_TRENDS_RSS_URL.strip()
     if not url:
         return []
-    return parse_rss(_request_bytes(url), "Google Trends RSS")
+    return parse_rss(_request_bytes(url), "Google Trends RSS", feed_url=url)
 
 
 def _unsupported_source() -> list[dict[str, Any]]:
@@ -739,6 +799,11 @@ def _ensure_status_rows(db: Session, providers: list[Provider]) -> dict[str, Sou
             "detail": "Waiting for the first live sync.",
             "last_checked": None,
             "items_synced": 0,
+            "records_fetched": 0,
+            "records_inserted": 0,
+            "records_updated": 0,
+            "records_duplicate": 0,
+            "records_failed": 0,
         }
         dialect_name = db.get_bind().dialect.name
         if dialect_name == "sqlite":
@@ -762,56 +827,150 @@ def _ensure_status_rows(db: Session, providers: list[Provider]) -> dict[str, Sou
     }
 
 
-def _unique_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def recover_stale_syncs(db: Session, now: datetime | None = None) -> int:
+    current_time = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    stale_after = max(30, REQUEST_TIMEOUT_SECONDS * (MAX_RETRIES + 1) + 2)
+    recovered = 0
+    for row in db.scalars(
+        select(SourceStatusModel).where(SourceStatusModel.status == "Syncing")
+    ).all():
+        if row.last_checked and (current_time - row.last_checked).total_seconds() < stale_after:
+            continue
+        message = "A previous collection job did not finish; the source is ready to retry."
+        statement = update(SourceStatusModel).where(
+            SourceStatusModel.id == row.id,
+            SourceStatusModel.status == "Syncing",
+        )
+        if row.last_checked is None:
+            statement = statement.where(SourceStatusModel.last_checked.is_(None))
+        else:
+            statement = statement.where(
+                SourceStatusModel.last_checked <= current_time - timedelta(seconds=stale_after)
+            )
+        result = db.execute(statement.values(
+            status="Error",
+            detail=message,
+            error_message=message,
+            records_fetched=0,
+            records_inserted=0,
+            records_updated=0,
+            records_duplicate=0,
+            records_failed=1,
+        ))
+        if result.rowcount != 1:
+            continue
+        db.add(SyncHistoryModel(
+            source_name=row.name,
+            started_at=row.last_checked or current_time,
+            completed_at=current_time,
+            status="Error",
+            records_collected=0,
+            records_failed=1,
+            error_message=message,
+        ))
+        recovered += 1
+    if recovered:
+        db.commit()
+    return recovered
+
+
+def _unique_items(
+    provider_name: str,
+    items: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], int, int]:
     unique: list[dict[str, Any]] = []
     seen_external_ids: set[str] = set()
+    duplicates = 0
+    failed = 0
     for item in items:
-        external_id = str(item["external_id"])
+        if not isinstance(item, dict):
+            failed += 1
+            continue
+        external_id = str(item.get("external_id") or "").strip()
+        title = str(item.get("title") or "").strip()
+        url = item.get("url")
+        parsed_url = urlparse(str(url)) if url else None
+        if (
+            item.get("source") != provider_name
+            or not external_id
+            or not title
+            or (
+                url is not None
+                and (
+                    parsed_url is None
+                    or parsed_url.scheme not in {"http", "https"}
+                    or not parsed_url.netloc
+                )
+            )
+        ):
+            failed += 1
+            continue
         if external_id in seen_external_ids:
+            duplicates += 1
             continue
         seen_external_ids.add(external_id)
         unique.append(item)
-    return unique
+    return unique, duplicates, failed
 
 
-def _persist_items(db: Session, provider_name: str, items: list[dict[str, Any]]) -> int:
-    changed = 0
-    collected_at = datetime.now(timezone.utc).replace(tzinfo=None)
+def _persist_items(
+    db: Session,
+    provider_name: str,
+    items: list[dict[str, Any]],
+    collected_at: datetime,
+) -> PersistenceCounts:
+    inserted = 0
+    updated = 0
+    duplicate = 0
     for item in items:
         external_id = str(item["external_id"])
         existing = db.scalar(select(FeedItemModel).where(
             FeedItemModel.source == provider_name,
             FeedItemModel.external_id == external_id,
         ))
-        if existing is None:
+        is_new = existing is None
+        if is_new:
             existing = FeedItemModel(
                 source=provider_name,
                 external_id=external_id,
                 title=item["title"],
+                first_collected_at=collected_at,
             )
             db.add(existing)
-        existing.author = item.get("author")
-        existing.author_verified = item.get("author_verified")
-        existing.text = item.get("text")
-        existing.url = item.get("url")
-        existing.timestamp = item["timestamp"]
+            inserted += 1
+        fields = {
+            "author": item.get("author"),
+            "author_verified": item.get("author_verified"),
+            "title": item["title"],
+            "text": item.get("text"),
+            "url": item.get("url"),
+            "timestamp": item.get("timestamp"),
+            "language": item.get("language"),
+            "content_type": item.get("content_type"),
+            "likes": item.get("likes"),
+            "comments": item.get("comments"),
+            "shares": item.get("shares"),
+            "views": item.get("views"),
+            "location": item.get("location"),
+            "raw_metadata": item.get("raw_metadata") or {},
+        }
+        changed = is_new or any(getattr(existing, field) != value for field, value in fields.items())
+        if not is_new and changed:
+            updated += 1
+        elif not is_new:
+            duplicate += 1
+        for field, value in fields.items():
+            setattr(existing, field, value)
         existing.collected_at = collected_at
-        existing.language = item.get("language")
-        existing.content_type = item.get("content_type")
-        existing.likes = item.get("likes")
-        existing.comments = item.get("comments")
-        existing.shares = item.get("shares")
-        existing.views = item.get("views")
-        existing.location = item.get("location")
-        existing.raw_metadata = item.get("raw_metadata") or {}
-        changed += 1
-    return changed
+        existing.verified_at = collected_at
+    return PersistenceCounts(inserted=inserted, updated=updated, duplicate=duplicate)
 
 
 def sync_sources(db: Session, force: bool = False) -> None:
     providers = get_providers()
     statuses = _ensure_status_rows(db, providers)
     now = datetime.now(timezone.utc).replace(tzinfo=None)
+    recover_stale_syncs(db, now)
     due: list[Provider] = []
 
     for provider in providers:
@@ -853,6 +1012,11 @@ def sync_sources(db: Session, force: bool = False) -> None:
                 detail="Fetching the latest public or authorized source records.",
                 last_checked=now,
                 error_message=None,
+                records_fetched=0,
+                records_inserted=0,
+                records_updated=0,
+                records_duplicate=0,
+                records_failed=0,
             ))
             if result.rowcount:
                 due.append(provider)
@@ -890,29 +1054,51 @@ def sync_sources(db: Session, force: bool = False) -> None:
             status.status = result_status
             status.error_message = error_message
             status.detail = error_message
+            status.items_synced = 0
+            status.records_fetched = 0
+            status.records_inserted = 0
+            status.records_updated = 0
+            status.records_duplicate = 0
+            status.records_failed = 1
             db.add(SyncHistoryModel(
                 source_name=provider.name,
                 started_at=now,
                 completed_at=completed_at,
                 status=result_status,
                 records_collected=0,
+                records_failed=1,
                 error_message=error_message,
             ))
             continue
         assert items is not None
-        unique_items = _unique_items(items)
-        item_count = _persist_items(db, provider.name, unique_items)
+        unique_items, batch_duplicates, invalid_items = _unique_items(provider.name, items)
+        counts = _persist_items(db, provider.name, unique_items, completed_at)
+        duplicate_count = counts.duplicate + batch_duplicates
+        fetched_count = len(items)
         status.status = "Connected"
         status.error_message = None
-        status.items_synced = item_count
+        status.items_synced = fetched_count
         status.last_success_at = completed_at
-        status.detail = f"Last sync received {item_count} current records."
+        status.records_fetched = fetched_count
+        status.records_inserted = counts.inserted
+        status.records_updated = counts.updated
+        status.records_duplicate = duplicate_count
+        status.records_failed = counts.failed + invalid_items
+        status.detail = (
+            f"Fetch returned {fetched_count}; inserted {counts.inserted}, updated "
+            f"{counts.updated}, duplicates {duplicate_count}, failed {counts.failed + invalid_items}."
+        )
         db.add(SyncHistoryModel(
             source_name=provider.name,
             started_at=now,
             completed_at=completed_at,
             status="Connected",
-            records_collected=item_count,
+            records_collected=len(unique_items),
+            records_fetched=fetched_count,
+            records_inserted=counts.inserted,
+            records_updated=counts.updated,
+            records_duplicate=duplicate_count,
+            records_failed=counts.failed + invalid_items,
         ))
         tracked_keywords = db.scalars(
             select(TrackedKeywordModel).where(TrackedKeywordModel.is_active.is_(True))
@@ -948,8 +1134,14 @@ def serialize_source_status(row: SourceStatusModel) -> dict[str, Any]:
         "status": row.status,
         "detail": row.detail,
         "last_checked": row.last_checked.isoformat() + "Z" if row.last_checked else None,
+        "last_attempted_at": row.last_checked.isoformat() + "Z" if row.last_checked else None,
         "last_success_at": row.last_success_at.isoformat() + "Z" if row.last_success_at else None,
         "items_synced": row.items_synced or 0,
+        "records_fetched": row.records_fetched or 0,
+        "records_inserted": row.records_inserted or 0,
+        "records_updated": row.records_updated or 0,
+        "records_duplicate": row.records_duplicate or 0,
+        "records_failed": row.records_failed or 0,
         "error_message": row.error_message,
     }
 
@@ -969,6 +1161,11 @@ def serialize_feed_item(item: FeedItemModel) -> dict[str, Any]:
         "url": item.url,
         "timestamp": timestamp.isoformat() if timestamp else None,
         "collected_at": item.collected_at.isoformat() + "Z" if item.collected_at else None,
+        "first_collected_at": (
+            item.first_collected_at.isoformat() + "Z" if item.first_collected_at else None
+        ),
+        "verified_at": item.verified_at.isoformat() + "Z" if item.verified_at else None,
+        "verification_status": "Live fetch verified" if item.verified_at else "Unverified historical",
         "language": item.language,
         "likes": item.likes,
         "comments": item.comments,

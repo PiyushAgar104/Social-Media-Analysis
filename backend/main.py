@@ -30,12 +30,13 @@ from .deepfake import DeepfakeUnavailable, InvalidMedia, analyze_media
 from .ingestion import (
     SourceError,
     get_providers,
+    recover_stale_syncs,
     search_gdelt_evidence,
     serialize_feed_item,
-    serialize_source_status,
     sync_sources,
 )
 from .scheduler import start_scheduler, stop_scheduler
+from .topics import extract_topic_terms
 
 app = FastAPI(title="TrendTrace AI", version="2.0.0")
 logger = logging.getLogger(__name__)
@@ -63,15 +64,6 @@ NEGATIVE_WORDS = {
     "attack", "bad", "crisis", "damage", "danger", "death", "decline", "fail",
     "failed", "fraud", "harm", "negative", "risk", "scam", "threat", "worse",
 }
-STOP_WORDS = {
-    "about", "after", "again", "also", "among", "been", "before", "being",
-    "could", "from", "have", "into", "just", "more", "most", "over", "said",
-    "says", "some", "than", "that", "their", "there", "these", "they", "this",
-    "through", "under", "very", "what", "when", "where", "which", "while",
-    "will", "with", "would", "your", "https", "http", "www", "com",
-}
-
-
 def _sentiment(text: str) -> str:
     words = set(re.findall(r"[a-z]{3,}", text.lower()))
     positive = len(words & POSITIVE_WORDS)
@@ -88,8 +80,16 @@ def _utc_naive(value: datetime) -> datetime:
 
 
 def _live_dashboard(db: Any) -> dict[str, Any]:
-    sources = db.scalars(select(SourceStatusModel).order_by(SourceStatusModel.name)).all()
     total_records = db.scalar(select(func.count()).select_from(FeedItemModel)) or 0
+    verified_records = db.scalar(
+        select(func.count()).select_from(FeedItemModel).where(FeedItemModel.verified_at.is_not(None))
+    ) or 0
+    current_time = datetime.now(timezone.utc).replace(tzinfo=None)
+    new_records_24h = db.scalar(
+        select(func.count()).select_from(FeedItemModel).where(
+            FeedItemModel.first_collected_at >= current_time - timedelta(hours=24)
+        )
+    ) or 0
     items = db.scalars(
         select(FeedItemModel)
         .order_by(desc(FeedItemModel.timestamp).nulls_last(), desc(FeedItemModel.id))
@@ -102,21 +102,26 @@ def _live_dashboard(db: Any) -> dict[str, Any]:
     term_sources: dict[str, set[str]] = defaultdict(set)
     term_sentiment: dict[str, list[str]] = defaultdict(list)
     term_engagement: dict[str, list[int]] = defaultdict(list)
+    hashtag_terms: set[str] = set()
     geography: Counter[str] = Counter()
     for row in feed:
         if row.get("location"):
             geography[row["location"]] += 1
-        for term in set(re.findall(r"(?<!\w)#?[a-z][a-z0-9_-]{3,}", f"{row['title']} {row['text']}".lower())):
-            clean_term = term.lstrip("#")
-            if clean_term not in STOP_WORDS and not clean_term.isdigit():
-                term_sources[clean_term].add(row["source"])
-                term_sentiment[clean_term].append(row["sentiment"])
-                if row["engagement_count"] is not None:
-                    term_engagement[clean_term].append(row["engagement_count"])
+        for term, is_hashtag in extract_topic_terms(row["title"], row["text"]).items():
+            term_sources[term].add(row["source"])
+            term_sentiment[term].append(row["sentiment"])
+            if is_hashtag:
+                hashtag_terms.add(term)
+            if row["engagement_count"] is not None:
+                term_engagement[term].append(row["engagement_count"])
 
     trends = []
     ranked_terms = sorted(
-        term_sources.items(),
+        (
+            (term, sources)
+            for term, sources in term_sources.items()
+            if len(term_sentiment[term]) >= 2
+        ),
         key=lambda pair: (len(term_sentiment[pair[0]]), len(pair[1])),
         reverse=True,
     )
@@ -126,7 +131,7 @@ def _live_dashboard(db: Any) -> dict[str, Any]:
         negative = scores.count("negative")
         sentiment = round(100 * (positive + 0.5 * (len(scores) - positive - negative)) / len(scores))
         trends.append({
-            "name": f"#{term}",
+            "name": f"#{term}" if term in hashtag_terms else term,
             "volume": len(scores),
             "sentiment": sentiment,
             "engagement": sum(term_engagement[term]) if term_engagement[term] else None,
@@ -145,11 +150,29 @@ def _live_dashboard(db: Any) -> dict[str, Any]:
             continue
     trend_series = [{"time": hour, "volume": count, "sentiment": None, "risk": None}
                     for hour, count in sorted(hourly_counts.items())]
-    latest = max((source.last_success_at for source in sources if source.last_success_at), default=None)
-    connected_count = sum(source.status == "Connected" for source in sources)
+    source_statuses = get_source_status(db)
+    connected_count = sum(source["verified"] for source in source_statuses)
+    configured_sources = {
+        provider.name for provider in get_providers() if not provider.missing_configuration
+    }
+    failed_source_count = sum(
+        source["name"] in configured_sources
+        and source["status"] in {"Error", "Unavailable", "Rate Limited", "Permission Required"}
+        for source in source_statuses
+    )
+    latest = max(
+        (
+            source.last_success_at
+            for source in db.scalars(select(SourceStatusModel)).all()
+            if source.last_success_at
+        ),
+        default=None,
+    )
     sample_count = len(feed)
     status_message = (
-        f"{connected_count} source(s) connected; showing the latest {sample_count} of {total_records} persisted records."
+        f"{connected_count} source(s) verified by a successful fetch; showing the latest "
+        f"{sample_count} of {total_records} persisted records, including "
+        f"{verified_records} live-source-verified and {total_records - verified_records} unverified historical."
         if sample_count
         else "No live records are available yet. Check source sync status and credentials."
     )
@@ -159,22 +182,31 @@ def _live_dashboard(db: Any) -> dict[str, Any]:
         "status_message": status_message,
         "last_updated": latest.isoformat() + "Z" if latest else None,
         "record_count": total_records,
+        "metrics": {
+            "verified_records": verified_records,
+            "unverified_historical_records": total_records - verified_records,
+            "new_records_24h": new_records_24h,
+            "active_sources": connected_count,
+            "configured_sources": len(configured_sources),
+            "failed_sources": failed_source_count,
+        },
         "kpis": [
-            {"label": "Persisted records", "value": str(total_records), "change": None, "trend": "neutral"},
-            {"label": "Connected sources", "value": str(connected_count), "change": None, "trend": "neutral"},
-            {"label": "Positive in feed", "value": str(sum(row["sentiment"] == "positive" for row in feed)), "change": None, "trend": "neutral"},
-            {"label": "Negative in feed", "value": str(sum(row["sentiment"] == "negative" for row in feed)), "change": None, "trend": "neutral"},
+            {"label": "Live-source verified", "value": str(verified_records), "change": None, "trend": "neutral"},
+            {"label": "Unverified historical", "value": str(total_records - verified_records), "change": None, "trend": "neutral"},
+            {"label": "New in last 24h", "value": str(new_records_24h), "change": None, "trend": "neutral"},
+            {"label": "Active sources", "value": str(connected_count), "change": None, "trend": "neutral"},
         ],
         "trend_series": trend_series,
         "trends": trends,
         "alerts": [],
         "feed": feed,
         "geography": [{"region": region, "value": count} for region, count in geography.most_common()],
-        "sources": [serialize_source_status(source) for source in sources],
+        "sources": source_statuses,
     }
 
 
 def get_source_status(db: Any) -> list[dict[str, Any]]:
+    recover_stale_syncs(db)
     configured_rows = {
         row.name: row
         for row in db.scalars(select(SourceStatusModel)).all()
@@ -186,16 +218,42 @@ def get_source_status(db: Any) -> list[dict[str, Any]]:
             status, detail = provider.missing_status, provider.missing_configuration
         elif row is None:
             status, detail = "Not Synced", "Waiting for the first live sync."
+        elif row.status == "Connected" and row.last_success_at is None:
+            status, detail = "Error", "Stored status has no successful fetch timestamp; retry the source."
         else:
             status, detail = row.status, row.detail
+        interval = max(
+            15,
+            settings.SYNC_INTERVAL_SECONDS,
+            provider.minimum_interval_seconds,
+        )
+        next_sync = (
+            row.last_checked + timedelta(seconds=interval)
+            if settings.ENABLE_SCHEDULER
+            and row
+            and not provider.missing_configuration
+            and row.last_checked
+            and status != "Syncing"
+            else None
+        )
+        last_attempted_at = row.last_checked.isoformat() + "Z" if row and row.last_checked else None
         result.append({
             "name": provider.name,
             "status": status,
             "detail": detail,
-            "last_checked": row.last_checked.isoformat() + "Z" if row and row.last_checked else None,
+            "last_checked": last_attempted_at,
+            "last_attempted_at": last_attempted_at,
             "last_success_at": row.last_success_at.isoformat() + "Z" if row and row.last_success_at else None,
             "items_synced": (row.items_synced or 0) if row else 0,
+            "records_fetched": (row.records_fetched or 0) if row else 0,
+            "records_inserted": (row.records_inserted or 0) if row else 0,
+            "records_updated": (row.records_updated or 0) if row else 0,
+            "records_duplicate": (row.records_duplicate or 0) if row else 0,
+            "records_failed": (row.records_failed or 0) if row else 0,
             "error_message": row.error_message if row else None,
+            "verified": status == "Connected" and bool(row and row.last_success_at),
+            "collection_mode": "Background scheduler" if settings.ENABLE_SCHEDULER else "Request-driven",
+            "next_scheduled_at": next_sync.isoformat() + "Z" if next_sync else None,
         })
     return result
 
@@ -213,6 +271,12 @@ def shutdown_event() -> None:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
+    try:
+        with SessionLocal() as db:
+            db.execute(select(1))
+    except Exception:
+        logger.exception("Database health check failed.")
+        raise HTTPException(status_code=503, detail="Database is unavailable.") from None
     return {"status": "ok", "app": "TrendTrace AI", "version": app.version}
 
 
@@ -287,11 +351,7 @@ def trends(
 
     aggregates: dict[tuple[str, str], dict[str, Any]] = {}
     for row in rows:
-        text = f"{row.title} {row.text or ''}".lower()
-        for term in set(re.findall(r"(?<!\w)#?[\w-]{3,}", text, flags=re.UNICODE)):
-            keyword = term.lstrip("#")
-            if keyword in STOP_WORDS or keyword.isdigit():
-                continue
+        for keyword in extract_topic_terms(row.title, row.text):
             key = (keyword, row.source)
             aggregate = aggregates.setdefault(key, {
                 "keyword": keyword,
@@ -306,11 +366,18 @@ def trends(
                 aggregate["engagement"] += sum(metrics)
                 aggregate["engagement_records"] += 1
 
+    total_mentions_by_keyword: Counter[str] = Counter()
+    for aggregate in aggregates.values():
+        total_mentions_by_keyword[aggregate["keyword"]] += aggregate["mentions"]
     ranked = sorted(
         aggregates.values(),
         key=lambda item: (item["mentions"], item["engagement"]),
         reverse=True,
-    )[:limit]
+    )
+    ranked = [
+        item for item in ranked
+        if total_mentions_by_keyword[item["keyword"]] >= 2
+    ][:limit]
     for item in ranked:
         if not item["engagement_records"]:
             item["engagement"] = None
@@ -445,6 +512,11 @@ def sync_history(
                     "completed_at": row.completed_at.isoformat() + "Z",
                     "status": row.status,
                     "records_collected": row.records_collected,
+                    "records_fetched": row.records_fetched,
+                    "records_inserted": row.records_inserted,
+                    "records_updated": row.records_updated,
+                    "records_duplicate": row.records_duplicate,
+                    "records_failed": row.records_failed,
                     "error_message": row.error_message,
                 }
                 for row in rows

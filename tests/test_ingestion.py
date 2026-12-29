@@ -28,10 +28,12 @@ from backend.ingestion import (
     get_search_query,
     _request_bytes,
     parse_rss,
+    recover_stale_syncs,
     search_gdelt_evidence,
     sync_sources,
 )
 from backend.main import _live_dashboard, _sentiment, search_claim_evidence
+from backend.topics import extract_topic_terms
 
 
 class IngestionTests(unittest.TestCase):
@@ -75,6 +77,55 @@ class IngestionTests(unittest.TestCase):
         self.assertEqual(record["external_id"], "entry-2")
         self.assertEqual(record["url"], "https://publisher.example/2")
         self.assertEqual(record["timestamp"].isoformat(), "2026-12-29T10:00:00")
+
+    def test_rss_description_removes_markup_urls_and_hidden_script_text(self):
+        rss = b"""<rss><channel><item>
+          <title>Climate update</title><link>https://publisher.example/story</link>
+          <description><![CDATA[<a href="https://publisher.example">Climate report</a>
+          <script>tracking parameter</script> energy transition]]></description>
+        </item></channel></rss>"""
+
+        [record] = parse_rss(rss, "News RSS")
+
+        self.assertEqual(record["text"], "Climate report energy transition")
+        self.assertNotIn("href", record["text"])
+        self.assertNotIn("tracking", record["text"])
+
+    def test_google_trends_records_use_real_article_links_and_distinct_topic_ids(self):
+        rss = b"""<rss><channel>
+          <item><title>Solar energy</title><link>https://trends.google.com/feed</link>
+            <news_item><news_item_title>Solar report</news_item_title>
+              <news_item_url>https://publisher.example/solar</news_item_url>
+              <news_item_source>Example Publisher</news_item_source>
+            </news_item>
+          </item>
+          <item><title>Wind energy</title><link>https://trends.google.com/feed</link>
+            <news_item><news_item_title>Wind report</news_item_title>
+              <news_item_url>https://publisher.example/solar</news_item_url>
+              <news_item_source>Example Publisher</news_item_source>
+            </news_item>
+          </item>
+        </channel></rss>"""
+
+        records = parse_rss(rss, "Google Trends RSS", "https://trends.google.com/feed")
+
+        self.assertEqual(len(records), 2)
+        self.assertNotEqual(records[0]["external_id"], records[1]["external_id"])
+        self.assertEqual(records[0]["url"], "https://publisher.example/solar")
+        self.assertEqual(records[0]["title"], "Solar energy")
+        self.assertEqual(records[0]["author"], "Example Publisher")
+
+    def test_topic_extraction_ignores_markup_attributes_urls_and_common_noise(self):
+        topics = extract_topic_terms(
+            "Climate report",
+            '<a href="https://news.example/articles">climate</a> '
+            '<script>tracking parameter</script> the and new climate-transition #Climate',
+        )
+
+        self.assertEqual(topics, {
+            "climate": True,
+            "climate-transition": False,
+        })
 
     @patch("backend.ingestion._request_json")
     def test_youtube_items_use_returned_ids_and_do_not_invent_metrics(self, request_json):
@@ -315,6 +366,8 @@ class IngestionTests(unittest.TestCase):
         missing_metrics = db.scalar(select(FeedItemModel).where(FeedItemModel.external_id == "post-2"))
         self.assertEqual(stored.title, "A real upstream post")
         self.assertEqual(stored.likes, 12)
+        self.assertIsNotNone(stored.first_collected_at)
+        self.assertIsNotNone(stored.verified_at)
         self.assertIsNone(missing_metrics.likes)
         self.assertIsNone(missing_metrics.comments)
         self.assertIsNone(missing_metrics.shares)
@@ -323,8 +376,13 @@ class IngestionTests(unittest.TestCase):
         self.assertIsNone(missing_metrics.language)
         self.assertIsNone(missing_metrics.author_verified)
         self.assertEqual(db.scalar(select(SourceStatusModel.status)), "Connected")
-        history = db.scalar(select(SyncHistoryModel))
+        history = db.scalars(
+            select(SyncHistoryModel).order_by(SyncHistoryModel.id.desc())
+        ).first()
         self.assertEqual(history.records_collected, 2)
+        self.assertEqual(history.records_fetched, 3)
+        self.assertEqual(history.records_inserted, 2)
+        self.assertEqual(history.records_duplicate, 1)
         snapshot = db.scalar(select(TrendSnapshotModel))
         self.assertEqual(
             (snapshot.keyword, snapshot.mentions, snapshot.engagement, snapshot.engagement_records),
@@ -332,6 +390,68 @@ class IngestionTests(unittest.TestCase):
         )
         self.assertEqual(
             db.scalar(select(func.count()).select_from(SourceStatusModel)),
+            1,
+        )
+        db.close()
+        engine.dispose()
+
+    def test_existing_records_are_counted_as_duplicates_on_repeated_forced_sync(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(engine)
+        db = Session(engine)
+        item = _base_item("Test", "post-1", "A real upstream post")
+        with patch("backend.ingestion.get_providers", return_value=[
+            Provider("Test", lambda: [item]),
+        ]):
+            sync_sources(db, force=True)
+            sync_sources(db, force=True)
+
+        latest = db.scalars(
+            select(SyncHistoryModel).order_by(SyncHistoryModel.id.desc())
+        ).first()
+        status = db.scalar(select(SourceStatusModel))
+        self.assertEqual(latest.records_inserted, 0)
+        self.assertEqual(latest.records_updated, 0)
+        self.assertEqual(latest.records_duplicate, 1)
+        self.assertEqual(status.records_inserted, 0)
+        self.assertEqual(status.records_duplicate, 1)
+        db.close()
+        engine.dispose()
+
+    def test_stale_sync_is_recovered_and_written_to_history(self):
+        engine = create_engine(
+            "sqlite://",
+            connect_args={"check_same_thread": False},
+            poolclass=StaticPool,
+        )
+        Base.metadata.create_all(engine)
+        db = Session(engine)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.add(SourceStatusModel(
+            name="Test",
+            status="Syncing",
+            detail="Collection started.",
+            last_checked=now - timedelta(minutes=5),
+        ))
+        db.commit()
+
+        recovered = recover_stale_syncs(db, now)
+        duplicate_recoveries = recover_stale_syncs(db, now)
+
+        status = db.scalar(select(SourceStatusModel))
+        history = db.scalar(select(SyncHistoryModel))
+        self.assertEqual(recovered, 1)
+        self.assertEqual(duplicate_recoveries, 0)
+        self.assertEqual(status.status, "Error")
+        self.assertIn("ready to retry", status.detail)
+        self.assertEqual(history.status, "Error")
+        self.assertEqual(history.records_failed, 1)
+        self.assertEqual(
+            db.scalar(select(func.count()).select_from(SyncHistoryModel)),
             1,
         )
         db.close()

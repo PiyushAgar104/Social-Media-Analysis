@@ -23,7 +23,12 @@ class MigrationTests(unittest.TestCase):
 
         inspector = inspect(engine)
         self.assertIn("sync_history", inspector.get_table_names())
-        self.assertIn("collected_at", {column["name"] for column in inspector.get_columns("feed_items")})
+        feed_columns = {column["name"] for column in inspector.get_columns("feed_items")}
+        self.assertIn("collected_at", feed_columns)
+        self.assertIn("verified_at", feed_columns)
+        self.assertIn("records_duplicate", {
+            column["name"] for column in inspector.get_columns("source_status")
+        })
         with engine.connect() as connection:
             row = connection.execute(
                 select(FeedItemModel.external_id).where(FeedItemModel.external_id == "existing-item")
@@ -33,7 +38,7 @@ class MigrationTests(unittest.TestCase):
                 select(migration_table.c.version).order_by(migration_table.c.version)
             ).scalars().all()
         self.assertEqual(row[0], "existing-item")
-        self.assertEqual(versions, [1, 2, 3])
+        self.assertEqual(versions, [1, 2, 3, 4])
         engine.dispose()
 
 
